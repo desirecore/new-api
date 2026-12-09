@@ -314,7 +314,7 @@ jobs:
             '{version:$version,source_sha:$source_sha,upstream_version:$upstream_version,build_url:$build_url,images:{ghcr:$ghcr[0],tencent:$tencent[0]},deploys_production:false}' \
             > release-files/release-metadata.json
           (cd release-files && sha256sum release-metadata.json UPGRADE.md > SHA256SUMS)
-          printf 'Official baseline: %s\n\nSource: %s\n\nVerified multi-architecture container build: %s\n\nIncludes the group/model topology view. See UPGRADE.md and release-metadata.json for image digests and the rc.33 upgrade requirements. Publishing this release does not deploy production.\n' \
+          printf 'Official baseline: %s\n\nSource: %s\n\nVerified multi-architecture container build: %s\n\nIncludes the group/model topology view. See UPGRADE.md and release-metadata.json for image digests and the upgrade requirements for this release. Publishing this release does not deploy production.\n' \
             "$UPSTREAM_VERSION" "$SOURCE_SHA" "$BUILD_URL" > release-files/NOTES.md
           if ! gh release view "$RELEASE_VERSION" >/dev/null 2>&1; then
             gh release create "$RELEASE_VERSION" --verify-tag --target "$SOURCE_SHA" \
