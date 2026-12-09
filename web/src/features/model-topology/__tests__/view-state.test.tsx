@@ -18,6 +18,14 @@ import type { TopologyModelQuery, TopologySearch } from '../types'
 import { detail, summary } from './fixtures'
 
 afterEach(() => vi.restoreAllMocks())
+
+function topologyRequestParams<T>(config: { params?: unknown } | undefined): T {
+  const params = config?.params
+  if (params === undefined) {
+    throw new Error('Missing topology request parameters')
+  }
+  return params as T
+}
 function wrapper() {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -46,7 +54,10 @@ it('isolates a late old-group response and keeps a successful detail after a sib
         },
       }
     }
-    const { group, model } = config?.params as { group: string; model: string }
+    const { group, model } = topologyRequestParams<{
+      group: string
+      model: string
+    }>(config)
     if (group === 'g') {
       return new Promise((resolve) => {
         resolveA = resolve
@@ -118,12 +129,11 @@ it('paginates the complete group and searches models outside the loaded pages', 
     if (url.endsWith('detail')) {
       return { data: { success: true, data: detail('org/model-a', 'vendor') } }
     }
-    const { keyword, p: page = 1 } = config?.params as TopologyModelQuery
+    const { keyword, p: page = 1 } =
+      topologyRequestParams<TopologyModelQuery>(config)
     const items = keyword
       ? [summary('org/model-a')]
-      : Array.from({ length: 50 }, (_, i) =>
-          summary(`m${(page - 1) * 50 + i}`)
-        )
+      : Array.from({ length: 50 }, (_, i) => summary(`m${(page - 1) * 50 + i}`))
     return {
       data: {
         success: true,
@@ -184,7 +194,7 @@ it('restores the model from a changed URL instead of retaining an old local sele
         },
       }
     }
-    const { model } = config?.params as { model: string }
+    const { model } = topologyRequestParams<{ model: string }>(config)
     return { data: { success: true, data: detail(model, 'X') } }
   })
   const { result, rerender } = renderHook(
@@ -264,7 +274,7 @@ it('loads selected table model details without expanding inline channels', async
         },
       }
     }
-    const { model } = config?.params as { model: string }
+    const { model } = topologyRequestParams<{ model: string }>(config)
     return { data: { success: true, data: detail(model, 'X') } }
   })
   function Table() {
