@@ -17,11 +17,14 @@ concurrency:
   group: desirecore-new-api-image-publish
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
 env:
   GHCR_IMAGE: ghcr.io/${{ github.repository_owner }}/new-api
-  TENCENT_IMAGE: ${{ vars.TENCENT_REGISTRY }}/${{ vars.TENCENT_NAMESPACE }}/new-api
-  TENCENT_REGISTRY: ${{ vars.TENCENT_REGISTRY }}
-  TENCENT_NAMESPACE: ${{ vars.TENCENT_NAMESPACE }}
+  RIMIAN_REGISTRY: registry.solar-corona.cn
+  RIMIAN_IMAGE: registry.solar-corona.cn/desirecore/new-api
 
 jobs:
   prepare:
@@ -39,17 +42,6 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ inputs.ref }}
-
-      - name: Validate image configuration
-        run: |
-          if [ -z "$TENCENT_REGISTRY" ]; then
-            echo "::error::GitHub variable TENCENT_REGISTRY is required"
-            exit 1
-          fi
-          if [ -z "$TENCENT_NAMESPACE" ]; then
-            echo "::error::GitHub variable TENCENT_NAMESPACE is required"
-            exit 1
-          fi
 
       - name: Resolve immutable release
         id: version
@@ -70,6 +62,32 @@ jobs:
           echo "ref=$SOURCE_REF" >> "$GITHUB_OUTPUT"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "version=$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Check release prerequisites
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RIMIAN_REGISTRY_USERNAME: ${{ secrets.RIMIAN_REGISTRY_USERNAME }}
+          RIMIAN_REGISTRY_PASSWORD: ${{ secrets.RIMIAN_REGISTRY_PASSWORD }}
+        run: |
+          if DRAFT=$(gh release view "$RELEASE_VERSION" --json isDraft --jq .isDraft 2>&1); then
+            if [ "$DRAFT" != true ]; then
+              echo "::error::Release $RELEASE_VERSION has already been published"
+              exit 1
+            fi
+          elif [ "$DRAFT" != 'release not found' ]; then
+            echo "::error::Cannot check publication status for $RELEASE_VERSION"
+            exit 1
+          fi
+          if [ ! -s "docs/releases/$RELEASE_VERSION.md" ]; then
+            echo "::error::Missing upgrade guide for $RELEASE_VERSION"
+            exit 1
+          fi
+          if [ -z "$RIMIAN_REGISTRY_USERNAME" ] || [ -z "$RIMIAN_REGISTRY_PASSWORD" ]; then
+            echo "::error::GitHub Actions secrets RIMIAN_REGISTRY_USERNAME and RIMIAN_REGISTRY_PASSWORD are required"
+            exit 1
+          fi
 
   verify:
     name: Verify release source
@@ -120,12 +138,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Log in to Tencent registry
+      - name: Log in to DesireCore registry
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
-          registry: ${{ vars.TENCENT_REGISTRY }}
-          username: ${{ secrets.TENCENT_REGISTRY_USERNAME }}
-          password: ${{ secrets.TENCENT_REGISTRY_PASSWORD }}
+          registry: ${{ env.RIMIAN_REGISTRY }}
+          username: ${{ secrets.RIMIAN_REGISTRY_USERNAME }}
+          password: ${{ secrets.RIMIAN_REGISTRY_PASSWORD }}
 
       - name: Resolve or resume immutable architecture image
         id: published
@@ -137,15 +155,22 @@ jobs:
           EXISTING_REF=""
           EXISTING_DIGEST=""
           MISSING_REFS=()
-          for IMAGE in "$GHCR_IMAGE" "$TENCENT_IMAGE"; do
+          for IMAGE in "$GHCR_IMAGE" "$RIMIAN_IMAGE"; do
             REF="$IMAGE:$RELEASE_VERSION-$ARCH"
-            if RAW=$(docker buildx imagetools inspect --raw "$REF" 2>&1); then
-              DIGEST=$(docker buildx imagetools inspect "$REF" --format '{{.Manifest.Digest}}')
-              PLATFORM_DIGEST=$(jq -r --arg arch "$ARCH" '[.manifests[]? | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest] | if length == 1 then .[0] else empty end' <<< "$RAW")
-              PLATFORM_DIGEST=${PLATFORM_DIGEST:-$DIGEST}
-              LABELS=$(docker buildx imagetools inspect "$IMAGE@$PLATFORM_DIGEST" --format '{{json .Image.Config.Labels}}')
-              if ! jq -e --arg sha "$SOURCE_SHA" --arg version "$RELEASE_VERSION" '."org.opencontainers.image.revision" == $sha and ."org.opencontainers.image.version" == $version' <<< "$LABELS" >/dev/null; then
-                echo "::error::Existing architecture image belongs to another release: $REF"
+            if DIGEST=$(docker buildx imagetools inspect "$REF" --format '{{.Manifest.Digest}}' 2>&1); then
+              RAW=$(docker buildx imagetools inspect --raw "$IMAGE@$DIGEST")
+              PLATFORM_DIGEST=$(jq -er --arg arch "$ARCH" --arg digest "$DIGEST" '
+                if has("manifests") then
+                  [.manifests[] | select(.platform.os != "unknown" or .platform.architecture != "unknown")]
+                  | select(length == 1) | .[0]
+                  | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest
+                else $digest end' <<< "$RAW")
+              CONFIG=$(docker buildx imagetools inspect "$IMAGE@$PLATFORM_DIGEST" --format '{{json .Image}}')
+              if ! jq -e --arg arch "$ARCH" --arg sha "$SOURCE_SHA" --arg version "$RELEASE_VERSION" '
+                .os == "linux" and .architecture == $arch
+                and .config.Labels."org.opencontainers.image.revision" == $sha
+                and .config.Labels."org.opencontainers.image.version" == $version' <<< "$CONFIG" >/dev/null; then
+                echo "::error::Existing architecture image has an unexpected platform or release: $REF"
                 exit 1
               fi
               if [ -n "$EXISTING_DIGEST" ] && [ "$EXISTING_DIGEST" != "$DIGEST" ]; then
@@ -154,7 +179,7 @@ jobs:
               fi
               EXISTING_REF="$IMAGE@$DIGEST"
               EXISTING_DIGEST="$DIGEST"
-            elif grep -Eiq 'not found|manifest unknown|404' <<< "$RAW"; then
+            elif grep -Eiq ': not found$|manifest unknown|unexpected status.*404' <<< "$DIGEST"; then
               MISSING_REFS+=("$REF")
             else
               echo "::error::Cannot inspect release image: $REF"
@@ -163,7 +188,7 @@ jobs:
           done
           if [ -n "$EXISTING_REF" ]; then
             for REF in "${MISSING_REFS[@]}"; do
-              docker buildx imagetools create -t "$REF" "$EXISTING_REF"
+              docker buildx imagetools create --prefer-index=false -t "$REF" "$EXISTING_REF"
               COPIED_DIGEST=$(docker buildx imagetools inspect "$REF" --format '{{.Manifest.Digest}}')
               test "$COPIED_DIGEST" = "$EXISTING_DIGEST"
             done
@@ -177,7 +202,7 @@ jobs:
         with:
           images: |
             ${{ env.GHCR_IMAGE }}
-            ${{ env.TENCENT_IMAGE }}
+            ${{ env.RIMIAN_IMAGE }}
           labels: |
             org.opencontainers.image.revision=${{ needs.prepare.outputs.sha }}
             org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
@@ -192,35 +217,45 @@ jobs:
           push: true
           tags: |
             ${{ env.GHCR_IMAGE }}:${{ needs.prepare.outputs.version }}-${{ matrix.arch }}
-            ${{ env.TENCENT_IMAGE }}:${{ needs.prepare.outputs.version }}-${{ matrix.arch }}
+            ${{ env.RIMIAN_IMAGE }}:${{ needs.prepare.outputs.version }}-${{ matrix.arch }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: mode=max
           sbom: true
 
-      - name: Check native image version
+      - name: Check both native images by digest
         env:
+          PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           IMAGE_DIGEST: ${{ steps.published.outputs.digest || steps.build.outputs.digest }}
         run: |
-          ACTUAL=$(docker run --rm --network none "$TENCENT_IMAGE@$IMAGE_DIGEST" --version)
-          test "$ACTUAL" = "$RELEASE_VERSION"
+          for IMAGE in "$GHCR_IMAGE" "$RIMIAN_IMAGE"; do
+            TAG_DIGEST=$(docker buildx imagetools inspect "$IMAGE:$RELEASE_VERSION-$ARCH" --format '{{.Manifest.Digest}}')
+            test "$TAG_DIGEST" = "$IMAGE_DIGEST"
+            docker pull --platform "$PLATFORM" "$IMAGE@$IMAGE_DIGEST"
+            ACTUAL=$(docker run --rm --network none --pull=never --platform "$PLATFORM" "$IMAGE@$IMAGE_DIGEST" --version)
+            test "$ACTUAL" = "$RELEASE_VERSION"
+          done
 
       - name: Install cosign
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
 
       - name: Sign image with cosign
+        env:
+          IMAGE_DIGEST: ${{ steps.published.outputs.digest || steps.build.outputs.digest }}
         run: |
-          cosign sign --yes ${{ env.GHCR_IMAGE }}@${{ steps.published.outputs.digest || steps.build.outputs.digest }}
-          cosign sign --yes ${{ env.TENCENT_IMAGE }}@${{ steps.published.outputs.digest || steps.build.outputs.digest }}
+          for IMAGE in "$GHCR_IMAGE" "$RIMIAN_IMAGE"; do
+            cosign sign --yes "$IMAGE@$IMAGE_DIGEST"
+          done
 
       - name: Output digest
         run: |
           echo "### Docker Image Digest (${{ matrix.arch }})" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           echo "${{ env.GHCR_IMAGE }}:${{ needs.prepare.outputs.version }}-${{ matrix.arch }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "${{ env.TENCENT_IMAGE }}:${{ needs.prepare.outputs.version }}-${{ matrix.arch }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "${{ env.RIMIAN_IMAGE }}:${{ needs.prepare.outputs.version }}-${{ matrix.arch }}" >> "$GITHUB_STEP_SUMMARY"
           echo "${{ steps.published.outputs.digest || steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
@@ -233,6 +268,9 @@ jobs:
       id-token: write
       packages: write
     steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
@@ -240,53 +278,93 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Log in to Tencent registry
+      - name: Log in to DesireCore registry
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
-          registry: ${{ vars.TENCENT_REGISTRY }}
-          username: ${{ secrets.TENCENT_REGISTRY_USERNAME }}
-          password: ${{ secrets.TENCENT_REGISTRY_PASSWORD }}
+          registry: ${{ env.RIMIAN_REGISTRY }}
+          username: ${{ secrets.RIMIAN_REGISTRY_USERNAME }}
+          password: ${{ secrets.RIMIAN_REGISTRY_PASSWORD }}
 
       - name: Publish or verify immutable multi-arch manifests
+        id: manifests
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          for IMAGE in "$GHCR_IMAGE" "$TENCENT_IMAGE"; do
+          AMD64=$(docker buildx imagetools inspect "$GHCR_IMAGE:$RELEASE_VERSION-amd64" --format '{{.Manifest.Digest}}')
+          ARM64=$(docker buildx imagetools inspect "$GHCR_IMAGE:$RELEASE_VERSION-arm64" --format '{{.Manifest.Digest}}')
+          RIMIAN_AMD64=$(docker buildx imagetools inspect "$RIMIAN_IMAGE:$RELEASE_VERSION-amd64" --format '{{.Manifest.Digest}}')
+          RIMIAN_ARM64=$(docker buildx imagetools inspect "$RIMIAN_IMAGE:$RELEASE_VERSION-arm64" --format '{{.Manifest.Digest}}')
+          if [ "$AMD64" != "$RIMIAN_AMD64" ] || [ "$ARM64" != "$RIMIAN_ARM64" ]; then
+            echo "::error::Registry architecture digests disagree"
+            exit 1
+          fi
+
+          INDEX_DIGEST=""
+          for IMAGE in "$GHCR_IMAGE" "$RIMIAN_IMAGE"; do
             REF="$IMAGE:$RELEASE_VERSION"
-            PLANNED=$(docker buildx imagetools create --dry-run "$REF-amd64" "$REF-arm64")
-            if EXISTING=$(docker buildx imagetools inspect --raw "$REF" 2>&1); then
-              EXPECTED=$(jq -cS '{schemaVersion,mediaType,manifests:(.manifests|sort_by(.digest)),annotations}' <<< "$PLANNED")
-              ACTUAL=$(jq -cS '{schemaVersion,mediaType,manifests:(.manifests|sort_by(.digest)),annotations}' <<< "$EXISTING")
-              if [ "$EXPECTED" != "$ACTUAL" ]; then
-                echo "::error::Refusing to overwrite an existing release index: $REF"
+            SOURCES=("$IMAGE@$AMD64" "$IMAGE@$ARM64")
+            PLANNED=$(docker buildx imagetools create --dry-run "${SOURCES[@]}")
+            jq -e '[.manifests[] | select(.platform.os != "unknown" or .platform.architecture != "unknown")
+              | [.platform.os, .platform.architecture]] | sort == [["linux","amd64"],["linux","arm64"]]' <<< "$PLANNED" >/dev/null
+            if ! DIGEST=$(docker buildx imagetools inspect "$REF" --format '{{.Manifest.Digest}}' 2>&1); then
+              if ! grep -Eiq ': not found$|manifest unknown|unexpected status.*404' <<< "$DIGEST"; then
+                echo "::error::Cannot inspect release index: $REF"
                 exit 1
               fi
-            elif grep -Eiq 'not found|manifest unknown|404' <<< "$EXISTING"; then
-              docker buildx imagetools create -t "$REF" "$REF-amd64" "$REF-arm64"
-            else
-              echo "::error::Cannot inspect release index: $REF"
+              docker buildx imagetools create -t "$REF" "${SOURCES[@]}"
+              DIGEST=$(docker buildx imagetools inspect "$REF" --format '{{.Manifest.Digest}}')
+            fi
+            PUBLISHED=$(docker buildx imagetools inspect --raw "$IMAGE@$DIGEST")
+            NORMALIZE='{schemaVersion,mediaType,manifests:(.manifests|sort_by(.digest)),annotations}'
+            if [ "$(jq -cS "$NORMALIZE" <<< "$PLANNED")" != "$(jq -cS "$NORMALIZE" <<< "$PUBLISHED")" ]; then
+              echo "::error::Release index does not match the verified architecture images: $REF"
               exit 1
             fi
+            if [ -n "$INDEX_DIGEST" ] && [ "$INDEX_DIGEST" != "$DIGEST" ]; then
+              echo "::error::Registry index digests disagree for $RELEASE_VERSION"
+              exit 1
+            fi
+            INDEX_DIGEST="$DIGEST"
           done
+          {
+            echo "index=$INDEX_DIGEST"
+            echo "amd64=$AMD64"
+            echo "arm64=$ARM64"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Install cosign
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
 
-      - name: Sign manifests with cosign
+      - name: Sign and verify the fixed release digests
+        env:
+          INDEX_DIGEST: ${{ steps.manifests.outputs.index }}
+          AMD64_DIGEST: ${{ steps.manifests.outputs.amd64 }}
+          ARM64_DIGEST: ${{ steps.manifests.outputs.arm64 }}
         run: |
-          cosign sign --yes ${{ env.GHCR_IMAGE }}:${{ needs.prepare.outputs.version }}
-          cosign sign --yes ${{ env.TENCENT_IMAGE }}:${{ needs.prepare.outputs.version }}
+          verify_signature() {
+            cosign verify --certificate-identity "$GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com "$1" >/dev/null
+          }
+          for IMAGE in "$GHCR_IMAGE" "$RIMIAN_IMAGE"; do
+            verify_signature "$IMAGE@$AMD64_DIGEST"
+            verify_signature "$IMAGE@$ARM64_DIGEST"
+          done
+          for IMAGE in "$GHCR_IMAGE" "$RIMIAN_IMAGE"; do
+            cosign sign --yes "$IMAGE@$INDEX_DIGEST"
+            verify_signature "$IMAGE@$INDEX_DIGEST"
+          done
 
       - name: Output manifest digest
+        env:
+          INDEX_DIGEST: ${{ steps.manifests.outputs.index }}
         run: |
-          echo "### Multi-arch Manifest Digests" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "---" >> "$GITHUB_STEP_SUMMARY"
-          docker buildx imagetools inspect ${{ env.GHCR_IMAGE }}:${{ needs.prepare.outputs.version }} >> "$GITHUB_STEP_SUMMARY"
-          echo "---" >> "$GITHUB_STEP_SUMMARY"
-          echo "---" >> "$GITHUB_STEP_SUMMARY"
-          docker buildx imagetools inspect ${{ env.TENCENT_IMAGE }}:${{ needs.prepare.outputs.version }} >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### Verified multi-architecture images"
+            echo '```'
+            echo "$GHCR_IMAGE@$INDEX_DIGEST"
+            echo "$RIMIAN_IMAGE@$INDEX_DIGEST"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish release metadata and upgrade guide
         env:
@@ -295,30 +373,37 @@ jobs:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
           BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          INDEX_DIGEST: ${{ steps.manifests.outputs.index }}
+          AMD64_DIGEST: ${{ steps.manifests.outputs.amd64 }}
+          ARM64_DIGEST: ${{ steps.manifests.outputs.arm64 }}
         run: |
           mkdir release-files
           gh api "repos/$GH_REPO/contents/docs/releases/$RELEASE_VERSION.md?ref=$SOURCE_SHA" \
             --jq '.content' | base64 --decode > release-files/UPGRADE.md
-          for REGISTRY in ghcr tencent; do
-            if [ "$REGISTRY" = ghcr ]; then IMAGE="$GHCR_IMAGE"; else IMAGE="$TENCENT_IMAGE"; fi
-            INDEX=$(docker buildx imagetools inspect "$IMAGE:$RELEASE_VERSION" --format '{{.Manifest.Digest}}')
-            AMD64=$(docker buildx imagetools inspect "$IMAGE:$RELEASE_VERSION-amd64" --format '{{.Manifest.Digest}}')
-            ARM64=$(docker buildx imagetools inspect "$IMAGE:$RELEASE_VERSION-arm64" --format '{{.Manifest.Digest}}')
-            jq -n --arg index "$IMAGE@$INDEX" --arg amd64 "$IMAGE@$AMD64" --arg arm64 "$IMAGE@$ARM64" \
-              '{index:$index,amd64:$amd64,arm64:$arm64}' > "release-files/$REGISTRY.json"
-          done
           UPSTREAM_VERSION=${RELEASE_VERSION%-desirecore.*}
           jq -n --arg version "$RELEASE_VERSION" --arg source_sha "$SOURCE_SHA" \
             --arg upstream_version "$UPSTREAM_VERSION" --arg build_url "$BUILD_URL" \
-            --slurpfile ghcr release-files/ghcr.json --slurpfile tencent release-files/tencent.json \
-            '{version:$version,source_sha:$source_sha,upstream_version:$upstream_version,build_url:$build_url,images:{ghcr:$ghcr[0],tencent:$tencent[0]},deploys_production:false}' \
+            --arg ghcr "$GHCR_IMAGE" --arg rimian "$RIMIAN_IMAGE" \
+            --arg index "$INDEX_DIGEST" --arg amd64 "$AMD64_DIGEST" --arg arm64 "$ARM64_DIGEST" '
+              def image($repo): {index:($repo+"@"+$index), amd64:($repo+"@"+$amd64), arm64:($repo+"@"+$arm64)};
+              {version:$version, source_sha:$source_sha, upstream_version:$upstream_version, build_url:$build_url,
+                images:{ghcr:image($ghcr), rimian:image($rimian)}, deploys_production:false}' \
             > release-files/release-metadata.json
           (cd release-files && sha256sum release-metadata.json UPGRADE.md > SHA256SUMS)
-          printf 'Official baseline: %s\n\nSource: %s\n\nVerified multi-architecture container build: %s\n\nIncludes the group/model topology view. See UPGRADE.md and release-metadata.json for image digests and the upgrade requirements for this release. Publishing this release does not deploy production.\n' \
+          printf 'Official baseline: %s\n\nSource: %s\n\nVerified multi-architecture container build: %s\n\nSee UPGRADE.md and release-metadata.json for the upgrade requirements and signed image digests in GHCR and the DesireCore registry. Publishing this release does not deploy production.\n' \
             "$UPSTREAM_VERSION" "$SOURCE_SHA" "$BUILD_URL" > release-files/NOTES.md
-          if ! gh release view "$RELEASE_VERSION" >/dev/null 2>&1; then
+          if DRAFT=$(gh release view "$RELEASE_VERSION" --json isDraft --jq .isDraft 2>&1); then
+            if [ "$DRAFT" != true ]; then
+              echo "::error::Release $RELEASE_VERSION has already been published"
+              exit 1
+            fi
+          elif [ "$DRAFT" = 'release not found' ]; then
             gh release create "$RELEASE_VERSION" --verify-tag --target "$SOURCE_SHA" \
-              --title "New API $RELEASE_VERSION" --prerelease --notes-file release-files/NOTES.md
+              --title "New API $RELEASE_VERSION" --draft --prerelease --notes-file release-files/NOTES.md
+          else
+            echo "::error::Cannot check publication status for $RELEASE_VERSION"
+            exit 1
           fi
           gh release upload "$RELEASE_VERSION" release-files/release-metadata.json \
             release-files/UPGRADE.md release-files/SHA256SUMS --clobber
+          gh release edit "$RELEASE_VERSION" --notes-file release-files/NOTES.md --draft=false
