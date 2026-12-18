@@ -158,9 +158,9 @@ Use this checklist before merging a temporary external PR:
 - Tests or manual verification are recorded in the PR.
 
 
-## Product Release Policy (2026-10-22)
+## Product Release Policy
 
-The rc.45 candidate becomes the new product baseline. Existing `main`, `deploy/main`, and `codex/*` branches remain historical references; do not merge them wholesale into the product baseline. New branches use `feature/`, `fix/`, or `release/`, never `codex/`. Record release candidates as `release/<version>` and freeze each published version with an immutable annotated Git tag.
+The current product baseline is [v1.0.0-rc.52-desirecore.1](releases/v1.0.0-rc.52-desirecore.1.md). See the [DesireCore gateway plan](plans/2026-12-18-desirecore-gateway-simplification.md) for the next phase. Existing `main`, `deploy/main`, and `codex/*` branches remain historical references; do not merge them wholesale into the product baseline. New branches use `feature/`, `fix/`, or `release/`, never `codex/`. Record release candidates as `release/<version>` and freeze each published version with an immutable annotated Git tag.
 
 Versions retain the official baseline and a product revision, for example `v1.0.0-rc.45-desirecore.1`, then `.2`; a new official baseline starts its product revision at `.1`. Keep the New API name, license, and QuantumNous attribution intact. Product releases do not imply deployment to production.
 
