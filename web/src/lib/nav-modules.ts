@@ -141,7 +141,13 @@ export function parseHeaderNavModules(raw: unknown): HeaderNavModules {
 export function parseHeaderNavModulesFromStatus(
   status: Record<string, unknown> | null
 ): HeaderNavModules {
-  return parseHeaderNavModules(status?.HeaderNavModules)
+  const modules = parseHeaderNavModules(status?.HeaderNavModules)
+  if (status?.desirecore_console === true) {
+    // These flags govern pages only. Server clients still use /api/pricing.
+    modules.pricing.enabled = false
+    modules.rankings.enabled = false
+  }
+  return modules
 }
 
 /**

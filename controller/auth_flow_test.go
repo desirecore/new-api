@@ -894,6 +894,7 @@ func TestOAuthLoginLegacyGitHubBindingRequiresAccountEvidence(t *testing.T) {
 		verifiedEmails    []string
 		verifiedEmailsErr error
 		registerEnabled   bool
+		compact           bool
 		expectLogin       bool
 		expectMigration   bool
 		expectNewAccount  bool
@@ -901,6 +902,7 @@ func TestOAuthLoginLegacyGitHubBindingRequiresAccountEvidence(t *testing.T) {
 		expectAuditParams string
 	}{
 		{name: "numeric legacy value registers a new account", existingGitHubID: "424242", legacyID: "424242", verifiedEmails: []string{"legacy-github@example.com"}, registerEnabled: true, expectLogin: true, expectNewAccount: true},
+		{name: "DesireCore disables new OAuth accounts despite legacy registration setting", existingGitHubID: "424242", legacyID: "424242", registerEnabled: true, compact: true},
 		{name: "numeric legacy value with registration disabled", existingGitHubID: "424242", legacyID: "424242", verifiedEmails: []string{"legacy-github@example.com"}},
 		{name: "soft-deleted legacy row registers a new account", existingGitHubID: "octocat-legacy", existingDeleted: true, legacyID: "octocat-legacy", verifiedEmails: []string{"legacy-github@example.com"}, registerEnabled: true, expectLogin: true, expectNewAccount: true},
 		{
@@ -928,9 +930,9 @@ func TestOAuthLoginLegacyGitHubBindingRequiresAccountEvidence(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			setupSecurityEnrollmentTest(t)
-			previousRegister := common.RegisterEnabled
-			common.RegisterEnabled = test.registerEnabled
-			t.Cleanup(func() { common.RegisterEnabled = previousRegister })
+			previousRegister, previousConsole := common.RegisterEnabled, common.DesireCoreConsole
+			common.RegisterEnabled, common.DesireCoreConsole = test.registerEnabled, test.compact
+			t.Cleanup(func() { common.RegisterEnabled, common.DesireCoreConsole = previousRegister, previousConsole })
 			existing := &model.User{Username: "legacy-github", Email: "legacy-github@example.com", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AffCode: "legacy-github", AuthVersion: 1, GitHubId: test.existingGitHubID}
 			if test.withoutEmail {
 				existing.Email = ""
@@ -981,6 +983,9 @@ func TestOAuthLoginLegacyGitHubBindingRequiresAccountEvidence(t *testing.T) {
 				return
 			}
 			assert.Empty(t, response.Header().Values("Set-Cookie"))
+			var created int64
+			require.NoError(t, model.DB.Model(&model.User{}).Where("github_id = ?", "900001").Count(&created).Error)
+			assert.Zero(t, created)
 			if test.expectAuditParams != "" {
 				assert.Equal(t, declined, result.Message)
 			}

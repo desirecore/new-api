@@ -47,6 +47,7 @@ import {
   useDataTable,
 } from '@/components/data-table'
 import { Button } from '@/components/ui/button'
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { useModelPricing } from '@/features/model-pricing/api'
 import {
   applyPricingDraft,
@@ -313,6 +314,9 @@ const ModelRatioVisualEditorComponent = forwardRef<
     ]
   )
 
+  const [showAllPrices, setShowAllPrices] = useState(false)
+  const sitePrices =
+    filterMode === 'all' && candidateModelNames !== undefined && !showAllPrices
   const models = useMemo(() => {
     const savedByName = new Map(
       pricingRows(savedOptions).map((row) => [row.name, row])
@@ -320,33 +324,42 @@ const ModelRatioVisualEditorComponent = forwardRef<
     const draftByName = new Map(
       pricingRows(draftOptions).map((row) => [row.name, row])
     )
-    // A plugin model that was never priced has no saved row; list it so its
-    // pricing issue can be seen and fixed here.
-    const modelNames =
-      filterMode === 'unset'
-        ? new Set(candidateModelNames ?? [])
-        : new Set([
-            ...savedByName.keys(),
-            ...draftByName.keys(),
-            ...pricingIssues.keys(),
-          ])
+    const active = new Set(candidateModelNames)
+    const names = new Set([
+      ...active,
+      ...savedByName.keys(),
+      ...draftByName.keys(),
+      ...pricingIssues.keys(),
+    ])
+    const needsReview = (row: ModelRow) =>
+      pricingIssues.has(row.name) || isBasePricingUnset(row.saved)
 
-    return (
-      [...modelNames]
-        .map((name) =>
-          buildModelRow(name, savedByName.get(name), draftByName.get(name))
-        )
-        // A pending deletion stays listed with its undo action until saved.
-        .filter(
-          (row) =>
-            filterMode !== 'unset' ||
-            (!row.isDraftDeleted && isBasePricingUnset(row.saved))
-        )
-        .sort((a, b) => a.name.localeCompare(b.name))
-    )
+    return [...names]
+      .map((name) =>
+        buildModelRow(name, savedByName.get(name), draftByName.get(name))
+      )
+      .filter((row) => {
+        if (filterMode === 'unset') {
+          return (
+            active.has(row.name) &&
+            !row.isDraftDeleted &&
+            isBasePricingUnset(row.saved)
+          )
+        }
+        // Draft additions and deletions must remain reachable for review and undo.
+        return !sitePrices || active.has(row.name) || row.isDraftChanged
+      })
+      .sort((a, b) => {
+        if (sitePrices) {
+          const priority = Number(needsReview(b)) - Number(needsReview(a))
+          if (priority) return priority
+        }
+        return a.name.localeCompare(b.name)
+      })
   }, [
     candidateModelNames,
     filterMode,
+    sitePrices,
     pricingIssues,
     savedOptions,
     draftOptions,
@@ -382,10 +395,10 @@ const ModelRatioVisualEditorComponent = forwardRef<
   )
   const defaultColumnFilters = useMemo<ColumnFiltersState>(
     () =>
-      filterMode === 'all' && attentionCount > 0
+      filterMode === 'all' && !candidateModelNames && attentionCount > 0
         ? [{ id: 'name', value: [PRICE_ATTENTION_FILTER] }]
         : [],
-    [filterMode, attentionCount]
+    [filterMode, candidateModelNames, attentionCount]
   )
   const columnFilters = columnFiltersOverride ?? defaultColumnFilters
   const handleColumnFiltersChange = useCallback<OnChangeFn<ColumnFiltersState>>(
@@ -619,6 +632,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
         onRestore: handleRestore,
         onEdit: handleEdit,
         deleteDisabled: filterMode === 'unset',
+        highlightUnset: sitePrices,
         taskModelNames,
         pricingIssues,
         t,
@@ -628,6 +642,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
       handleDelete,
       handleRestore,
       filterMode,
+      sitePrices,
       t,
       taskModelNames,
       pricingIssues,
@@ -731,10 +746,16 @@ const ModelRatioVisualEditorComponent = forwardRef<
   const hasRows = table.getRowModel().rows.length > 0
 
   let emptyStateText = t('No models configured. Use Add model to get started.')
-  if (table.getState().globalFilter) {
+  if (sitePrices && candidateModelsLoading) {
+    emptyStateText = t('Loading...')
+  } else if (table.getState().globalFilter) {
     emptyStateText = t('No models match your search')
   } else if (table.getState().columnFilters.length > 0) {
     emptyStateText = t('No models match the selected filters')
+  } else if (sitePrices) {
+    emptyStateText = t(
+      'Enable a channel to see its models here, or select All prices and presets.'
+    )
   } else if (filterMode === 'unset') {
     emptyStateText = candidateModelsLoading
       ? t('Loading...')
@@ -794,6 +815,28 @@ const ModelRatioVisualEditorComponent = forwardRef<
             key={toolbarVersion}
             table={table}
             searchPlaceholder={t('Search models...')}
+            additionalSearch={
+              filterMode === 'all' &&
+              candidateModelNames && (
+                <NativeSelect
+                  aria-label={t('Model scope')}
+                  value={showAllPrices ? 'all' : 'site'}
+                  onChange={(event) => {
+                    setShowAllPrices(event.target.value === 'all')
+                    table.resetRowSelection()
+                    table.setPageIndex(0)
+                    table.setColumnFilters([])
+                  }}
+                >
+                  <NativeSelectOption value='site'>
+                    {t('Active models')}
+                  </NativeSelectOption>
+                  <NativeSelectOption value='all'>
+                    {t('All prices and presets')}
+                  </NativeSelectOption>
+                </NativeSelect>
+              )
+            }
             searchDebounceMs={250}
             filters={[
               {

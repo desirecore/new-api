@@ -23,8 +23,13 @@ import { useTranslation } from 'react-i18next'
 
 import { DataTablePage, useDataTable } from '@/components/data-table'
 import { ErrorState } from '@/components/error-state'
-import { useModelPricing } from '@/features/model-pricing/api'
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
+import {
+  useModelPricing,
+  useCanEditModelPricing,
+} from '@/features/model-pricing/api'
 import { useMediaQuery } from '@/hooks'
+import { useStatus } from '@/hooks/use-status'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
 import {
   getServerMessage,
@@ -34,7 +39,7 @@ import {
 import { getModels, searchModels, getVendors } from '../api'
 import { DEFAULT_PAGE_SIZE } from '../constants'
 import { modelsQueryKeys, vendorsQueryKeys } from '../lib'
-import type { ModelSquareState } from '../types'
+import type { ChannelState, ModelSquareState } from '../types'
 import { DataTableBulkActions } from './data-table-bulk-actions'
 import { useModelsColumns } from './models-columns'
 import { useModels } from './models-provider'
@@ -46,6 +51,16 @@ export function ModelsTable() {
   const { selectedVendor } = useModels()
   const isMobile = useMediaQuery('(max-width: 640px)')
 
+  const search = route.useSearch()
+  const navigate = route.useNavigate()
+  const { status, loading: statusLoading } = useStatus()
+  const compact = status?.desirecore_console === true
+  const canPrice = useCanEditModelPricing()
+  const defaultScope = compact && !search.vendor?.length ? 'configured' : 'all'
+  const requested = compact ? (search.channel_state ?? defaultScope) : 'all'
+  const scope = requested === 'unpriced' && !canPrice ? defaultScope : requested
+  const channelState = scope === 'all' ? undefined : scope
+
   // URL state management
   const {
     globalFilter,
@@ -56,8 +71,8 @@ export function ModelsTable() {
     onPaginationChange,
     ensurePageInRange,
   } = useTableUrlState({
-    search: route.useSearch(),
-    navigate: route.useNavigate(),
+    search,
+    navigate,
     pagination: {
       defaultPage: 1,
       defaultPageSize: isMobile ? 10 : DEFAULT_PAGE_SIZE,
@@ -74,11 +89,13 @@ export function ModelsTable() {
   // Extract filters from column filters
   const statusFilter =
     (columnFilters.find((f) => f.id === 'status')?.value as string[]) || []
-  const squareState = (
-    columnFilters.find((f) => f.id === 'square_state')?.value as
-      | ModelSquareState[]
-      | undefined
-  )?.[0]
+  const squareState = compact
+    ? undefined
+    : (
+        columnFilters.find((f) => f.id === 'square_state')?.value as
+          | ModelSquareState[]
+          | undefined
+      )?.[0]
   const vendorFilter =
     (columnFilters.find((f) => f.id === 'vendor_id')?.value as string[]) || []
   const syncFilter =
@@ -112,7 +129,7 @@ export function ModelsTable() {
       : undefined)
 
   const statusFilterValue =
-    statusFilter.length > 0 && !statusFilter.includes('all')
+    !compact && statusFilter.length > 0 && !statusFilter.includes('all')
       ? statusFilter[0]
       : undefined
   const syncFilterValue =
@@ -129,42 +146,31 @@ export function ModelsTable() {
     syncFilterValue
   )
 
-  // Fetch models data
-  // eslint-disable-next-line @tanstack/query/exhaustive-deps
-  const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
-    queryKey: modelsQueryKeys.list({
-      include_channel_models: true,
-      keyword: globalFilter,
-      vendor: activeVendorFilter,
-      status: statusFilterValue,
-      square_state: squareState,
-      sync_official: syncFilterValue,
-      p: pagination.pageIndex + 1,
-      page_size: pagination.pageSize,
-    }),
-    queryFn: async () => {
-      if (shouldSearch) {
-        return requireServerSuccess(
-          await searchModels({
-            include_channel_models: true,
-            keyword: globalFilter,
-            vendor: activeVendorFilter,
-            status: statusFilterValue,
-            square_state: squareState,
-            sync_official: syncFilterValue,
-            p: pagination.pageIndex + 1,
-            page_size: pagination.pageSize,
-          })
-        )
+  const listParams = {
+    include_channel_models: true,
+    channel_state: channelState,
+    p: pagination.pageIndex + 1,
+    page_size: pagination.pageSize,
+  }
+  const params = shouldSearch
+    ? {
+        ...listParams,
+        keyword: globalFilter,
+        vendor: activeVendorFilter,
+        status: statusFilterValue,
+        square_state: squareState,
+        sync_official: syncFilterValue,
       }
-      return requireServerSuccess(
-        await getModels({
-          include_channel_models: true,
-          p: pagination.pageIndex + 1,
-          page_size: pagination.pageSize,
-        })
-      )
-    },
+    : listParams
+  const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
+    enabled: !statusLoading,
+    queryKey: modelsQueryKeys.list(params),
+    queryFn: async () =>
+      requireServerSuccess(
+        'keyword' in params
+          ? await searchModels(params)
+          : await getModels(params)
+      ),
   })
 
   const models = data?.data?.items || []
@@ -181,7 +187,12 @@ export function ModelsTable() {
   let pricingState: 'loading' | 'error' | undefined
   if (pricingQuery.isError) pricingState = 'error'
   else if (pricingQuery.isLoading) pricingState = 'loading'
-  const columns = useModelsColumns(vendors, pricingQuery.data, pricingState)
+  const columns = useModelsColumns(
+    vendors,
+    pricingQuery.data,
+    pricingState,
+    compact
+  )
 
   // React Table instance
   const { table } = useDataTable({
@@ -191,6 +202,7 @@ export function ModelsTable() {
     columns,
     totalCount,
     initialColumnVisibility: {
+      square_state: !compact,
       description: false,
       id: false,
       vendor_id: false,
@@ -233,20 +245,27 @@ export function ModelsTable() {
     )
   }
 
+  let emptyDescription = t('Try adjusting your search')
+  if (!shouldSearch && scope === 'configured') {
+    emptyDescription = t(
+      'Add models to a channel or select All models to see metadata without a channel.'
+    )
+  } else if (!shouldSearch && !channelState) {
+    emptyDescription = t(
+      'No models available. Create your first model to get started.'
+    )
+  }
+
   return (
     <DataTablePage
       showMobileBulkActions
       mobileProps={{ enableRowSelection: true }}
       table={table}
       columns={columns}
-      isLoading={isLoading}
+      isLoading={isLoading || statusLoading}
       isFetching={isFetching}
       emptyTitle={t('No Models Found')}
-      emptyDescription={
-        shouldSearch
-          ? t('Try adjusting your search')
-          : t('No models available. Create your first model to get started.')
-      }
+      emptyDescription={emptyDescription}
       skeletonKeyPrefix='model-skeleton'
       applyHeaderSize
       pinnedColumns={[
@@ -255,28 +274,63 @@ export function ModelsTable() {
       ]}
       toolbarProps={{
         searchPlaceholder: t('Filter by model name...'),
+        additionalSearch: compact && (
+          <NativeSelect
+            aria-label={t('Model scope')}
+            value={scope}
+            onChange={(event) => {
+              const value = event.target.value as ChannelState | 'all'
+              table.resetRowSelection()
+              void navigate({
+                search: (prev) => ({ ...prev, channel_state: value, page: 1 }),
+              })
+            }}
+          >
+            <NativeSelectOption value='configured'>
+              {t('Channel models')}
+            </NativeSelectOption>
+            {canPrice && (
+              <NativeSelectOption value='unpriced'>
+                {t('Unset price models')}
+              </NativeSelectOption>
+            )}
+            <NativeSelectOption value='unconfigured'>
+              {t('Metadata only')}
+            </NativeSelectOption>
+            <NativeSelectOption value='offline'>
+              {t('No available channels')}
+            </NativeSelectOption>
+            <NativeSelectOption value='all'>
+              {t('All models')}
+            </NativeSelectOption>
+          </NativeSelect>
+        ),
         searchDebounceMs: 500,
         filters: [
-          {
-            columnId: 'status',
-            title: t('Display policy'),
-            options: [
-              { label: t('Allowed'), value: 'enabled' },
-              { label: t('Not listed'), value: 'disabled' },
-            ],
-            singleSelect: true,
-          },
-          {
-            columnId: 'square_state',
-            title: t('Model square visibility'),
-            options: [
-              { label: t('Displayed'), value: 'visible' },
-              { label: t('Unavailable'), value: 'unavailable' },
-              { label: t('Listing hidden'), value: 'hidden' },
-              { label: t('Partly shown'), value: 'partial' },
-            ],
-            singleSelect: true,
-          },
+          ...(compact
+            ? []
+            : [
+                {
+                  columnId: 'status',
+                  title: t('Display policy'),
+                  options: [
+                    { label: t('Allowed'), value: 'enabled' },
+                    { label: t('Not listed'), value: 'disabled' },
+                  ],
+                  singleSelect: true,
+                },
+                {
+                  columnId: 'square_state',
+                  title: t('Model square visibility'),
+                  options: [
+                    { label: t('Displayed'), value: 'visible' },
+                    { label: t('Unavailable'), value: 'unavailable' },
+                    { label: t('Listing hidden'), value: 'hidden' },
+                    { label: t('Partly shown'), value: 'partial' },
+                  ],
+                  singleSelect: true,
+                },
+              ]),
           {
             columnId: 'vendor_id',
             title: t('Vendor'),

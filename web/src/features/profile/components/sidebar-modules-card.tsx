@@ -143,6 +143,7 @@ export function SidebarModulesCard() {
   )
   const visibleSectionDefs = status
     ? sectionDefs.flatMap((section) => {
+        if (status.desirecore_console && section.key === 'chat') return []
         const adminSection = adminConfig[section.key]
         if (!adminSection?.enabled) return []
 

@@ -215,7 +215,7 @@ func writeLoginResponse(c *gin.Context, user *model.User, bundle *service.AuthBu
 }
 
 func Register(c *gin.Context) {
-	if !common.RegisterEnabled {
+	if !common.SelfRegistrationEnabled() {
 		common.ApiErrorT(c, "New user registration has been disabled by administrator")
 		return
 	}

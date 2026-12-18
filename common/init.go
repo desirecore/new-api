@@ -29,6 +29,10 @@ func printHelp() {
 	fmt.Println("Usage: newapi [--port <port>] [--log-dir <log directory>] [--version] [--help]")
 }
 
+func SelfRegistrationEnabled() bool {
+	return RegisterEnabled && !DesireCoreConsole
+}
+
 func InitEnv() {
 	flag.Parse()
 
@@ -36,6 +40,8 @@ func InitEnv() {
 	if envVersion != "" {
 		Version = envVersion
 	}
+
+	DesireCoreConsole = GetEnvOrDefaultBool("DESIRECORE_CONSOLE", strings.Contains(Version, "-desirecore."))
 
 	if *PrintVersion {
 		fmt.Println(Version)

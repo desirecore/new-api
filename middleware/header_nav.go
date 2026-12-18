@@ -15,9 +15,12 @@ type headerNavAccess struct {
 }
 
 func getHeaderNavAccess(module string) headerNavAccess {
+	if common.DesireCoreConsole && module == "rankings" {
+		return headerNavAccess{}
+	}
 	fallback := headerNavAccess{
 		Enabled:     true,
-		RequireAuth: false,
+		RequireAuth: common.DesireCoreConsole && module == "pricing",
 	}
 
 	common.OptionMapRWMutex.RLock()
@@ -33,7 +36,9 @@ func getHeaderNavAccess(module string) headerNavAccess {
 		return fallback
 	}
 
-	return parseHeaderNavAccess(parsed[module], fallback)
+	access := parseHeaderNavAccess(parsed[module], fallback)
+	access.RequireAuth = access.RequireAuth || fallback.RequireAuth
+	return access
 }
 
 func parseHeaderNavAccess(raw any, fallback headerNavAccess) headerNavAccess {

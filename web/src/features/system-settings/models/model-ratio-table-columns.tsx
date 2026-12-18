@@ -27,6 +27,7 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { cn } from '@/lib/utils'
 
 import {
+  isBasePricingUnset,
   getModeLabel,
   getPriceChangeKind,
   getPriceDetail,
@@ -53,6 +54,7 @@ type BuildModelRatioColumnsOptions = {
   onRestore: (name: string) => void
   onEdit: (model: ModelRow) => void
   deleteDisabled?: boolean
+  highlightUnset?: boolean
   taskModelNames?: Set<string>
   /** Task model prices the gateway reports a plugin cannot charge, by model. */
   pricingIssues?: Map<string, ModelPricingIssue[]>
@@ -64,6 +66,7 @@ export function buildModelRatioColumns({
   onRestore,
   onEdit,
   deleteDisabled,
+  highlightUnset,
   taskModelNames,
   pricingIssues,
   t,
@@ -130,6 +133,18 @@ export function buildModelRatioColumns({
                 {row.getValue('name')}
               </span>
               {changeKind && <PriceChangeBadge kind={changeKind} />}
+              {highlightUnset &&
+                !changeKind &&
+                !issues &&
+                !showTaskPricingBadge &&
+                isBasePricingUnset(row.original.saved) && (
+                  <StatusBadge
+                    label={t('Unset price')}
+                    variant='warning'
+                    copyable={false}
+                    className='shrink-0'
+                  />
+                )}
               {showTieredBadge && !row.original.isDraftDeleted ? (
                 <StatusBadge
                   label={t('Tiered')}

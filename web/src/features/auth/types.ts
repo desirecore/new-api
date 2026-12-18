@@ -88,6 +88,7 @@ export interface ApiResponse<T = unknown> {
 // ============================================================================
 
 export interface SystemStatus {
+  desirecore_console?: boolean
   success?: boolean
   message?: string
   data?: {

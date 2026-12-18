@@ -53,7 +53,8 @@ const EMPTY_VENDORS: Vendor[] = []
 export function useModelsColumns(
   vendors: Vendor[] = EMPTY_VENDORS,
   pricing?: ModelPricingConfig,
-  pricingState?: 'loading' | 'error'
+  pricingState?: 'loading' | 'error',
+  compact = false
 ): ColumnDef<Model>[] {
   const { t } = useTranslation()
   const canPrice = useCanEditModelPricing()
@@ -217,6 +218,17 @@ export function useModelsColumns(
         enableSorting: false,
         cell: ({ row }) => {
           const state = getModelChannelState(row.original)
+          if (compact && !row.original.bound_channels?.length) {
+            return (
+              <StatusBadge
+                label={t(state.label)}
+                variant={
+                  row.original.configured_channel_count ? 'warning' : 'neutral'
+                }
+                copyable={false}
+              />
+            )
+          }
           return (
             <div className='min-w-0 text-sm'>
               <Tooltip>
@@ -379,5 +391,14 @@ export function useModelsColumns(
         meta: { mobileHidden: true },
       },
     ]
-  }, [t, canPrice, vendorMap, priceMap, pricingState, setCurrentRow, setOpen])
+  }, [
+    t,
+    compact,
+    canPrice,
+    vendorMap,
+    priceMap,
+    pricingState,
+    setCurrentRow,
+    setOpen,
+  ])
 }

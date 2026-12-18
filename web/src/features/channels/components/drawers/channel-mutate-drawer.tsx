@@ -111,6 +111,7 @@ import type { PluginIconInput } from '@/features/task-plugins/lib/plugin-icon'
 import { fromRequestPluginConfigDraft } from '@/features/task-plugins/lib/request-plugins'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { useHiddenClickUnlock } from '@/hooks/use-hidden-click-unlock'
+import { useStatus } from '@/hooks/use-status'
 import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
@@ -133,6 +134,7 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import {
   getAllModels,
+  getEnabledModels,
   getChannel,
   getChannelDefaultBaseURLs,
   getGroups,
@@ -613,6 +615,14 @@ export function ChannelMutateDrawer({
     enabled: open && !showProviderPicker,
   })
 
+  const { status } = useStatus()
+  const compact = status?.desirecore_console === true
+  const siteModels = useQuery({
+    queryKey: ['enabled-models'],
+    queryFn: async () => requireServerSuccess(await getEnabledModels()),
+    enabled: compact && open && !showProviderPicker,
+  })
+
   // Fetch prefill model groups
   const { data: prefillGroupsData } = useQuery({
     queryKey: ['prefill_groups', 'model'],
@@ -1075,35 +1085,6 @@ export function ChannelMutateDrawer({
     return aliases
   }, [modelMappingGuardrail.entries])
 
-  // Transform models to multi-select options. Redirected models carry their
-  // upstream target as a hint so the picker shows which names are aliases.
-  const modelOptions = useMemo(() => {
-    const targetBySource = new Map(
-      modelMappingGuardrail.entries.map((entry) => [entry.source, entry.target])
-    )
-    const allModels = new Set([
-      ...allModelsList,
-      ...currentModelsArray,
-      ...pluginExtensions.flatMap((plugin) => plugin.models),
-    ])
-    return [...allModels].map((model) => {
-      const target = targetBySource.get(model)
-      return {
-        value: model,
-        label: model,
-        hint: target
-          ? t('Redirects to {{model}}', { model: target })
-          : undefined,
-      }
-    })
-  }, [
-    allModelsList,
-    currentModelsArray,
-    pluginExtensions,
-    modelMappingGuardrail.entries,
-    t,
-  ])
-
   const upstreamUpdateMeta = useMemo(() => {
     const settings = parseSettingsRecord(currentSettings)
     const detectedModels = Array.isArray(
@@ -1356,6 +1337,41 @@ export function ChannelMutateDrawer({
   })
   const upstreamModelList =
     discovery.status === 'success' ? discovery.models : NO_UPSTREAM_MODELS
+  // Transform models to multi-select options. Redirected models carry their
+  // upstream target as a hint so the picker shows which names are aliases.
+  const modelOptions = useMemo(() => {
+    const targetBySource = new Map(
+      modelMappingGuardrail.entries.map((entry) => [entry.source, entry.target])
+    )
+    const allModels = new Set([
+      ...(compact ? currentModelsArray : []),
+      ...(compact ? upstreamModelList : []),
+      ...(compact ? (siteModels.data?.data ?? []) : []),
+      ...allModelsList,
+      ...currentModelsArray,
+      ...pluginExtensions.flatMap((plugin) => plugin.models),
+    ])
+    return [...allModels].map((model) => {
+      const target = targetBySource.get(model)
+      return {
+        value: model,
+        label: model,
+        hint: target
+          ? t('Redirects to {{model}}', { model: target })
+          : undefined,
+      }
+    })
+  }, [
+    compact,
+    siteModels.data,
+    upstreamModelList,
+    allModelsList,
+    currentModelsArray,
+    pluginExtensions,
+    modelMappingGuardrail.entries,
+    t,
+  ])
+
   const batchMappingSource: ModelMappingBatchSource =
     upstreamModelList.length > 0 ? 'upstream' : 'channel'
   const canBatchMap =

@@ -31,6 +31,7 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Switch } from '@/components/ui/switch'
+import { useStatus } from '@/hooks/use-status'
 
 import {
   SettingsControlChildren,
@@ -102,6 +103,7 @@ export function HeaderNavigationSection({
   initialSerialized,
 }: HeaderNavigationSectionProps) {
   const { t } = useTranslation()
+  const { status } = useStatus()
   const updateOption = useUpdateOption()
   const formDefaults = useMemo(() => toFormValues(config), [config])
 
@@ -245,54 +247,59 @@ export function HeaderNavigationSection({
           </div>
 
           <div className='grid gap-4 lg:grid-cols-2'>
-            {accessModules.map((module) => (
-              <SettingsControlGroup key={module.enabledKey}>
-                <FormField
-                  control={form.control}
-                  name={module.enabledKey}
-                  render={({ field }) => (
-                    <SettingsSwitchItem>
-                      <SettingsSwitchContent>
-                        <FormLabel>{module.title}</FormLabel>
-                        <FormDescription>{module.description}</FormDescription>
-                      </SettingsSwitchContent>
-                      <FormControl>
-                        <Switch
-                          checked={field.value}
-                          onCheckedChange={field.onChange}
-                        />
-                      </FormControl>
-                      <FormMessage />
-                    </SettingsSwitchItem>
-                  )}
-                />
-
-                <FormField
-                  control={form.control}
-                  name={module.requireAuthKey}
-                  render={({ field }) => (
-                    <SettingsControlChildren>
-                      <SettingsSwitchItem className='py-2'>
+            {!status?.desirecore_console &&
+              accessModules.map((module) => (
+                <SettingsControlGroup key={module.enabledKey}>
+                  <FormField
+                    control={form.control}
+                    name={module.enabledKey}
+                    render={({ field }) => (
+                      <SettingsSwitchItem>
                         <SettingsSwitchContent>
-                          <FormLabel>{module.requireAuthTitle}</FormLabel>
+                          <FormLabel>{module.title}</FormLabel>
                           <FormDescription>
-                            {module.requireAuthDescription}
+                            {module.description}
                           </FormDescription>
                         </SettingsSwitchContent>
                         <FormControl>
                           <Switch
                             checked={field.value}
                             onCheckedChange={field.onChange}
-                            disabled={!form.watch(module.requireAuthDependsOn)}
                           />
                         </FormControl>
                         <FormMessage />
                       </SettingsSwitchItem>
-                    </SettingsControlChildren>
-                  )}
-                />
-              </SettingsControlGroup>
-            ))}
+                    )}
+                  />
+
+                  <FormField
+                    control={form.control}
+                    name={module.requireAuthKey}
+                    render={({ field }) => (
+                      <SettingsControlChildren>
+                        <SettingsSwitchItem className='py-2'>
+                          <SettingsSwitchContent>
+                            <FormLabel>{module.requireAuthTitle}</FormLabel>
+                            <FormDescription>
+                              {module.requireAuthDescription}
+                            </FormDescription>
+                          </SettingsSwitchContent>
+                          <FormControl>
+                            <Switch
+                              checked={field.value}
+                              onCheckedChange={field.onChange}
+                              disabled={
+                                !form.watch(module.requireAuthDependsOn)
+                              }
+                            />
+                          </FormControl>
+                          <FormMessage />
+                        </SettingsSwitchItem>
+                      </SettingsControlChildren>
+                    )}
+                  />
+                </SettingsControlGroup>
+              ))}
           </div>
         </SettingsForm>
       </Form>

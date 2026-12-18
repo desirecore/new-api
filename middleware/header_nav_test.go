@@ -82,6 +82,18 @@ func performHeaderNavRequest(t *testing.T, handler gin.HandlerFunc, authenticate
 	return recorder
 }
 
+func TestDesireCoreCatalogAccess(t *testing.T) {
+	previous := common.DesireCoreConsole
+	common.DesireCoreConsole = true
+	t.Cleanup(func() { common.DesireCoreConsole = previous })
+	withHeaderNavModules(t, `{"pricing":{"enabled":true,"requireAuth":false},"rankings":true}`)
+	for _, loggedIn := range []bool{false, true} {
+		assert.Equal(t, http.StatusForbidden, performHeaderNavRequest(t, HeaderNavModuleAuth("rankings"), loggedIn).Code)
+	}
+	assert.Equal(t, http.StatusUnauthorized, performHeaderNavRequest(t, HeaderNavModuleAuth("pricing"), false).Code)
+	assert.Equal(t, http.StatusOK, performHeaderNavRequest(t, HeaderNavModuleAuth("pricing"), true).Code)
+}
+
 func TestHeaderNavModuleAuthAllowsDefaultPublicAccess(t *testing.T) {
 	withHeaderNavModules(t, "")
 

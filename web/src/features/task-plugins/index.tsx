@@ -35,6 +35,7 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { NodeSyncIndicator } from '@/features/system-info/components/node-sync-indicator'
+import { useStatus } from '@/hooks/use-status'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import {
@@ -58,7 +59,9 @@ export function TaskPlugins() {
   const search = route.useSearch()
   const navigate = route.useNavigate()
   const [detail, setDetail] = useState<TaskPluginListItem | null>(null)
-  const [tab, setTab] = useState('installed')
+  const { status } = useStatus()
+  const [selectedTab, setTab] = useState('installed')
+  const tab = status?.desirecore_console ? 'installed' : selectedTab
   const [uploadKey, setUploadKey] = useState<string | null>(null)
   const [uploadOpen, setUploadOpen] = useState(false)
   const [confirmDisable, setConfirmDisable] = useState(false)
@@ -159,17 +162,19 @@ export function TaskPlugins() {
             onValueChange={setTab}
             className='flex h-full min-h-0 flex-col gap-4'
           >
-            <div className='shrink-0 border-b'>
-              <TabsList
-                variant='line'
-                className='justify-start gap-4 group-data-horizontal/tabs:h-10'
-              >
-                <TabsTrigger value='installed'>{t('Installed')}</TabsTrigger>
-                <TabsTrigger value='marketplace'>
-                  {t('Marketplace')}
-                </TabsTrigger>
-              </TabsList>
-            </div>
+            {!status?.desirecore_console && (
+              <div className='shrink-0 border-b'>
+                <TabsList
+                  variant='line'
+                  className='justify-start gap-4 group-data-horizontal/tabs:h-10'
+                >
+                  <TabsTrigger value='installed'>{t('Installed')}</TabsTrigger>
+                  <TabsTrigger value='marketplace'>
+                    {t('Marketplace')}
+                  </TabsTrigger>
+                </TabsList>
+              </div>
+            )}
             <TabsContent value='installed' className='min-h-0 flex-1'>
               <PluginsTable
                 kind={search.kind}

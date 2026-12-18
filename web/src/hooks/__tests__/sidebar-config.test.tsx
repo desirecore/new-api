@@ -66,17 +66,24 @@ afterEach(() => {
   useAuthStore.getState().auth.reset()
 })
 
-function sidebarFor(admin?: object, user?: object, canConfigure = true) {
+function sidebarFor(
+  admin?: object,
+  user?: object,
+  canConfigure = true,
+  compact = false,
+  role = 1
+) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
   client.setQueryData(['status'], {
+    desirecore_console: compact,
     SidebarModulesAdmin: admin ? JSON.stringify(admin) : '',
   })
   useAuthStore.getState().auth.setUser({
     id: 1,
     username: 'alice',
-    role: 1,
+    role,
     permissions: { sidebar_settings: canConfigure },
     sidebar_modules: user ? JSON.stringify(user) : '',
   })
@@ -93,6 +100,27 @@ function sidebarFor(admin?: object, user?: object, canConfigure = true) {
   )
   return result
 }
+
+it.each([
+  [1, []],
+  [ROLE.ADMIN, ['Playground']],
+] as const)(
+  'limits chat entries for role %i in the compact console',
+  (role, expected) => {
+    const { result } = sidebarFor(
+      undefined,
+      { chat: { enabled: true, chat: true, playground: true } },
+      true,
+      true,
+      role
+    )
+    expect(
+      result.current
+        .find((group) => group.id === 'chat')
+        ?.items.map((item) => item.title) ?? []
+    ).toEqual(expected)
+  }
+)
 
 describe('security sidebar visibility', () => {
   it('old configurations show Security & Access immediately after Profile and keep API Keys', () => {

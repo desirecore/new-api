@@ -30,6 +30,7 @@ import { formatQuota } from '@/lib/format'
 import type { UserWalletData } from '../types'
 
 interface AffiliateRewardsCardProps {
+  historyOnly?: boolean
   user: UserWalletData | null
   affiliateLink: string
   onTransfer: () => void
@@ -39,6 +40,7 @@ interface AffiliateRewardsCardProps {
 
 export function AffiliateRewardsCard({
   user,
+  historyOnly,
   affiliateLink,
   onTransfer,
   complianceConfirmed = true,
@@ -73,11 +75,13 @@ export function AffiliateRewardsCard({
             <h3 className='truncate text-sm font-semibold'>
               {t('Referral Program')}
             </h3>
-            <p className='text-muted-foreground line-clamp-1 text-xs'>
-              {t(
-                'Earn rewards when users join through your referral link. Transfer accumulated rewards to your balance anytime.'
-              )}
-            </p>
+            {!historyOnly && (
+              <p className='text-muted-foreground line-clamp-1 text-xs'>
+                {t(
+                  'Earn rewards when users join through your referral link. Transfer accumulated rewards to your balance anytime.'
+                )}
+              </p>
+            )}
           </div>
         </div>
 
@@ -99,19 +103,23 @@ export function AffiliateRewardsCard({
         </div>
 
         <div className='flex items-center gap-2'>
-          <Input
-            value={affiliateLink}
-            readOnly
-            className='border-muted bg-background/70 h-9 min-w-0 flex-1 font-mono text-xs'
-          />
-          <CopyButton
-            value={affiliateLink}
-            variant='outline'
-            className='bg-background size-9 shrink-0'
-            iconClassName='size-4'
-            tooltip={t('Copy referral link')}
-            aria-label={t('Copy referral link')}
-          />
+          {!historyOnly && (
+            <>
+              <Input
+                value={affiliateLink}
+                readOnly
+                className='border-muted bg-background/70 h-9 min-w-0 flex-1 font-mono text-xs'
+              />
+              <CopyButton
+                value={affiliateLink}
+                variant='outline'
+                className='bg-background size-9 shrink-0'
+                iconClassName='size-4'
+                tooltip={t('Copy referral link')}
+                aria-label={t('Copy referral link')}
+              />
+            </>
+          )}
           {hasRewards && (
             <Button
               onClick={onTransfer}

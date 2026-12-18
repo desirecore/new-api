@@ -109,6 +109,17 @@ func modelManagementRequest(t *testing.T, handler gin.HandlerFunc, method, path 
 	return recorder
 }
 
+func TestModelScopeRejectsInvalidOrUnauthorizedFilters(t *testing.T) {
+	for state, status := range map[string]int{"invalid": http.StatusBadRequest, "unpriced": http.StatusForbidden} {
+		recorder := httptest.NewRecorder()
+		context, _ := gin.CreateTestContext(recorder)
+		context.Request = httptest.NewRequest(http.MethodGet, "/api/models/?channel_state="+state, nil)
+		context.Set("role", common.RoleAdminUser)
+		GetAllModelsMeta(context)
+		assert.Equal(t, status, recorder.Code, state)
+	}
+}
+
 func TestModelPricingConversionDatabaseMatrix(t *testing.T) {
 	previousQuota := common.QuotaPerUnit
 	common.QuotaPerUnit = 500000
@@ -709,6 +720,16 @@ export function parseTaskResult() { return {}; }
 				assert.Zero(t, byName["listing-new"].Id)
 				assert.Equal(t, 2, byName["listing-new"].ConfiguredChannelCount)
 				assert.Equal(t, 1, byName["listing-disabled"].ConfiguredChannelCount)
+				for state, count := range map[string]int{"configured": 5, "unconfigured": 1, "offline": 1, "unpriced": 4} {
+					var scoped listingResponse
+					modelManagementRequest(t, SearchModelsMeta, "GET", "/api/models/search?include_channel_models=true&keyword=listing-&page_size=1&channel_state="+state, nil, &scoped)
+					require.True(t, scoped.Success)
+					assert.Equal(t, count, scoped.Data.Total, state)
+					require.Len(t, scoped.Data.Items, 1)
+					if state == "offline" {
+						assert.Equal(t, "listing-disabled", scoped.Data.Items[0].ModelName)
+					}
+				}
 				assert.Empty(t, byName["listing-disabled"].BoundChannels)
 				assert.Zero(t, byName[catalog.ModelName].ConfiguredChannelCount)
 				for _, tc := range []struct {

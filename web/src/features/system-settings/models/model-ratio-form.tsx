@@ -50,6 +50,7 @@ import {
   pricingOptions,
 } from '@/features/model-pricing/pricing'
 import { useMediaQuery } from '@/hooks'
+import { useStatus } from '@/hooks/use-status'
 import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
@@ -220,13 +221,15 @@ export const ModelRatioForm = memo(function ModelRatioForm({
     pendingEditor ||
     exposeRatioEnabled !== savedValues.ExposeRatioEnabled
 
+  const { status } = useStatus()
+  const loadSiteModels = isUnsetVariant || status?.desirecore_console === true
   const enabledModelsQuery = useQuery({
     queryKey: ['enabled-models'],
     queryFn: async () => requireServerSuccess(await getEnabledModels()),
-    enabled: isUnsetVariant,
+    enabled: loadSiteModels,
   })
 
-  const enabledModelsError = isUnsetVariant
+  const enabledModelsError = loadSiteModels
     ? enabledModelsQuery.isError ||
       (enabledModelsQuery.data !== undefined &&
         !enabledModelsQuery.data.success)
@@ -460,10 +463,12 @@ export const ModelRatioForm = memo(function ModelRatioForm({
               billingExpr={form.watch('BillingExpr')}
               pluginBillingExpr={form.watch('PluginBillingExpr')}
               candidateModelNames={
-                isUnsetVariant ? enabledModelsQuery.data?.data : undefined
+                loadSiteModels && !enabledModelsError
+                  ? (enabledModelsQuery.data?.data ?? [])
+                  : undefined
               }
               candidateModelsLoading={
-                isUnsetVariant && enabledModelsQuery.isLoading
+                loadSiteModels && enabledModelsQuery.isLoading
               }
               filterMode={isUnsetVariant ? 'unset' : 'all'}
               onSave={handleSave}

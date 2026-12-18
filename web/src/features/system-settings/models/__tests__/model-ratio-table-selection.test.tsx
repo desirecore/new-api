@@ -137,6 +137,27 @@ async function renderEditor(fixture: EditorFixture = {}) {
   return { ...view, queryClient }
 }
 
+it('shows active models with missing prices first and keeps presets accessible', async () => {
+  const user = userEvent.setup()
+  await renderEditor({ candidateModelNames: ['gpt-4.1-mini', 'missing-price'] })
+  const selector = screen.getByRole('combobox', { name: 'Model scope' })
+  expect(selector).toHaveValue('site')
+  expect(screen.queryByText('claude-sonnet')).not.toBeInTheDocument()
+  const missing = screen.getByRole('row', { name: /missing-price/ })
+  expect(
+    within(missing).getByRole('cell', { name: /missing-price/ })
+  ).toHaveTextContent('Unset price')
+  expect(screen.getAllByRole('row').indexOf(missing)).toBeLessThan(
+    screen
+      .getAllByRole('row')
+      .indexOf(screen.getByRole('row', { name: /gpt-4/ }))
+  )
+  await user.selectOptions(selector, 'all')
+  expect(await screen.findByText('claude-sonnet')).toBeVisible()
+  await user.selectOptions(selector, 'site')
+  expect(screen.queryByText('claude-sonnet')).not.toBeInTheDocument()
+})
+
 // A drag-select ends with mousedown/mouseup inside the row and the browser
 // then fires `click` on the row. Only that final `click` is dispatched here so
 // the text selection created by the drag is still active when the row opens

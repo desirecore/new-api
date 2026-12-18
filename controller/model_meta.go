@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/helper"
 
 	"github.com/gin-gonic/gin"
 )
@@ -31,13 +32,26 @@ func listModelsMeta(c *gin.Context, keyword, vendor string) {
 		return
 	}
 
+	channelState := c.Query("channel_state")
+	switch channelState {
+	case "", "configured", "unconfigured", "offline":
+	case "unpriced":
+		if c.GetInt("role") != common.RoleRootUser {
+			c.AbortWithStatus(http.StatusForbidden)
+			return
+		}
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid channel state"})
+		return
+	}
+	filterBeforePagination := squareState != "" || channelState != ""
 	pageInfo := common.GetPageQuery(c)
-	if squareState != "" && (pageInfo.GetPage() < 1 || pageInfo.GetPageSize() < 1) {
+	if filterBeforePagination && (pageInfo.GetPage() < 1 || pageInfo.GetPageSize() < 1) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid pagination"})
 		return
 	}
 	offset, limit := pageInfo.GetStartIdx(), pageInfo.GetPageSize()
-	if squareState != "" {
+	if filterBeforePagination {
 		// Visibility depends on live channels and metadata rules. Filter the
 		// enriched candidate set before counting and paginating the results.
 		offset, limit = 0, -1
@@ -55,10 +69,10 @@ func listModelsMeta(c *gin.Context, keyword, vendor string) {
 		common.ApiError(c, err)
 		return
 	}
-	if squareState != "" {
+	if filterBeforePagination {
 		filtered := make([]*model.Model, 0, len(modelsMeta))
 		for _, metadata := range modelsMeta {
-			if metadata.SquareState == squareState {
+			if (squareState == "" || metadata.SquareState == squareState) && matchesChannelState(metadata, channelState) {
 				filtered = append(filtered, metadata)
 			}
 		}
@@ -81,6 +95,22 @@ func listModelsMeta(c *gin.Context, keyword, vendor string) {
 		"page_size":     pageInfo.GetPageSize(),
 		"vendor_counts": vendorCounts,
 	})
+}
+
+// A metadata rule can describe many models. Only concrete names have prices.
+func matchesChannelState(row *model.Model, state string) bool {
+	switch state {
+	case "configured":
+		return row.ConfiguredChannelCount > 0
+	case "unconfigured":
+		return row.ConfiguredChannelCount == 0
+	case "offline":
+		return row.ConfiguredChannelCount > 0 && len(row.BoundChannels) == 0
+	case "unpriced":
+		return row.NameRule == model.NameRuleExact && row.ConfiguredChannelCount > 0 && !helper.HasModelBillingConfig(row.ModelName)
+	default:
+		return true
+	}
 }
 
 // GetModelMeta 根据 ID 获取单条模型信息
@@ -258,6 +288,10 @@ func enrichModels(models []*model.Model) error {
 			continue
 		}
 		metadata.HasMetadata = metadata.Id > 0
+		if metadata.NameRule == model.NameRuleExact {
+			metadata.ConfiguredChannelCount = len(configured[metadata.ModelName])
+			continue
+		}
 		channelIDs := make(map[int]struct{})
 		for name, ids := range configured {
 			if metadata.MatchesName(name) {
@@ -275,6 +309,12 @@ func enrichModels(models []*model.Model) error {
 	if err := model.FillModelSquareStates(models, configured, connections); err != nil {
 		return err
 	}
+	// Filtering runs before pagination. Index exact names once so that only
+	// prefix, suffix and contains rules scan the full set of connections.
+	byName := make(map[string][]model.ModelConnection)
+	for _, connection := range connections {
+		byName[connection.Model] = append(byName[connection.Model], connection)
+	}
 	for _, metadata := range models {
 		if metadata == nil {
 			continue
@@ -284,7 +324,11 @@ func enrichModels(models []*model.Model) error {
 		names := make(map[string]bool)
 		endpoints := make(map[string]bool)
 		quotas := make(map[int]bool)
-		for _, connection := range connections {
+		candidates := connections
+		if metadata.NameRule == model.NameRuleExact {
+			candidates = byName[metadata.ModelName]
+		}
+		for _, connection := range candidates {
 			name := connection.Model
 			if !metadata.MatchesName(name) {
 				continue
