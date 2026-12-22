@@ -12,13 +12,22 @@ import (
 )
 
 const (
-	ModelFun      = "fun-asr-realtime"
-	ModelQwen     = "qwen-audio-3.1-asr-flash-streaming"
-	MaxDuration   = 33    // seconds of 16 kHz mono PCM16
-	MaxTokens     = 65536 // defensive upper bound for one task, not a price or estimate
-	pcmRate       = 16000
-	inferencePath = "/api-ws/v1/inference"
+	ModelFun         = "fun-asr-realtime"
+	ModelQwen        = "qwen-audio-3.1-asr-flash-streaming"
+	ModelQwenMessage = "qwen-audio-3.1-asr-flash-message"
+	MaxDuration      = 33    // seconds of 16 kHz mono PCM16
+	MaxTokens        = 65536 // defensive upper bound for one task, not a price or estimate
+	pcmRate          = 16000
+	inferencePath    = "/api-ws/v1/inference"
 )
+
+func IsQwenModel(name string) bool {
+	return name == ModelQwen || name == ModelQwenMessage
+}
+
+func SupportsModel(name string) bool {
+	return name == ModelFun || IsQwenModel(name)
+}
 
 var (
 	errInvalid      = errors.New("invalid ASR request")
@@ -53,6 +62,12 @@ type Usage struct {
 	TotalTokens  int `json:"total_tokens,omitempty"`
 }
 
+// Token Plan credentials cannot be billed as pay-as-you-go ASR usage.
+// Ordinary workspace keys may include dots, so do not parse their suffix.
+func validChannelKey(key string) bool {
+	return key != "" && !strings.ContainsAny(key, " \r\n\t") && !strings.HasPrefix(key, "sk-sp-")
+}
+
 // Never carry the channel's arbitrary URL, parameters, or credentials into a dial.
 func endpoint(base string) (string, error) {
 	if base == "" {
@@ -64,7 +79,8 @@ func endpoint(base string) (string, error) {
 		return "", errInvalid
 	}
 	host := strings.ToLower(u.Hostname())
-	if host != "dashscope.aliyuncs.com" && (!workspaceHost.MatchString(host) || host == "trial.cn-beijing.maas.aliyuncs.com") {
+	if host != "dashscope.aliyuncs.com" && (!workspaceHost.MatchString(host) ||
+		host == "trial.cn-beijing.maas.aliyuncs.com" || host == "token-plan.cn-beijing.maas.aliyuncs.com") {
 		return "", errInvalid
 	}
 	switch strings.TrimSuffix(u.Path, "/") {
@@ -77,6 +93,10 @@ func endpoint(base string) (string, error) {
 
 func validParameters(params map[string]any, model string) bool {
 	if params["format"] != "pcm" || params["sample_rate"] != float64(pcmRate) {
+		return false
+	}
+	// Message defaults to final-only output. This route promises live previews.
+	if model == ModelQwenMessage && params["intermediate_result_enabled"] != true {
 		return false
 	}
 	for name, value := range params {
@@ -97,11 +117,15 @@ func validParameters(params map[string]any, model string) bool {
 				return false
 			}
 		case "keep_dialect":
-			if _, ok := value.(bool); model != ModelQwen || !ok {
+			if _, ok := value.(bool); !IsQwenModel(model) || !ok {
 				return false
 			}
 		case "vad_model":
-			if model != ModelQwen || value != "near_meeting_16k" {
+			if !IsQwenModel(model) || value != "near_meeting_16k" {
+				return false
+			}
+		case "intermediate_result_enabled":
+			if model != ModelQwenMessage {
 				return false
 			}
 		default:
@@ -136,7 +160,7 @@ func command(data []byte, model, taskID string) (string, []byte, error) {
 		params, _ := payload["parameters"].(map[string]any)
 		if header["action"] != "run-task" || len(payload) != 6 || payload["task_group"] != "audio" ||
 			payload["task"] != "asr" || payload["function"] != "recognition" ||
-			(model != ModelFun && model != ModelQwen) || payload["model"] != model || !validParameters(params, model) {
+			!SupportsModel(model) || payload["model"] != model || !validParameters(params, model) {
 			return id, nil, errInvalid
 		}
 	}

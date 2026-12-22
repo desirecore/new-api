@@ -428,7 +428,7 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 	if c.Request.URL.Path == "/v1/audio/transcriptions/stream" {
 		query := c.Request.URL.Query()
 		models := query["model"]
-		if len(query) != 1 || len(models) != 1 || (models[0] != bailianstream.ModelFun && models[0] != bailianstream.ModelQwen) {
+		if len(query) != 1 || len(models) != 1 || !bailianstream.SupportsModel(models[0]) {
 			return nil, false, errors.New("expected one supported streaming ASR model")
 		}
 		return &ModelRequest{Model: models[0]}, true, nil

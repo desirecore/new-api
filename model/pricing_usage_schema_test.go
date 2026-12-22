@@ -105,6 +105,7 @@ func TestBailianASRTokenPricingRequiresExplicitRates(t *testing.T) {
 	const name = bailianstream.ModelQwen
 	insertPricingEndpointChannel(t, 952, constant.ChannelTypeAli, dto.ChannelOtherSettings{})
 	insertPricingEndpointAbility(t, 952, name)
+	insertPricingEndpointAbility(t, 952, bailianstream.ModelQwenMessage)
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString("{}"))
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(common.GetJsonString(map[string]float64{name: 3})))
 	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString("{}"))
@@ -131,6 +132,16 @@ func TestBailianASRTokenPricingRequiresExplicitRates(t *testing.T) {
 	assert.Equal(t, 0.75, catalog[name].CompletionRatio)
 	assert.Empty(t, catalog[name].BillingUsageSchema)
 	assert.Equal(t, []constant.EndpointType{constant.EndpointTypeBailianASRStream}, catalog[name].SupportedEndpointTypes)
+	const message = bailianstream.ModelQwenMessage
+	assert.NotContains(t, catalog, message)
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(common.GetJsonString(map[string]float64{message: 1})))
+	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(common.GetJsonString(map[string]float64{message: 0.5})))
+	InvalidatePricingCache()
+	catalog = pricingByModel(GetPricing())
+	assert.NotContains(t, catalog, name)
+	assert.Equal(t, []constant.EndpointType{constant.EndpointTypeBailianASRStream}, catalog[message].SupportedEndpointTypes)
+	assert.Equal(t, 1.0, catalog[message].ModelRatio)
+	assert.Equal(t, 0.5, catalog[message].CompletionRatio)
 }
 
 func pricingUsagePluginSource(version, usageSchema string) string {

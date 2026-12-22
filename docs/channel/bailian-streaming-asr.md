@@ -6,6 +6,8 @@
 
 支持的渠道地址为 `https://dashscope.aliyuncs.com` 或 `https://{工作空间ID}.cn-beijing.maas.aliyuncs.com`。上游使用 WSS 和固定的 `/api-ws/v1/inference`。请按[地域与接入地址](https://help.aliyun.com/zh/model-studio/regions)核对渠道与密钥。禁止跨模型映射。
 
+该路由按上游用量结算。请使用按量付费工作空间的密钥，允许新版密钥包含点号。网关在连接前拒绝 [Token Plan 专属地址](https://help.aliyun.com/zh/model-studio/base-url) `token-plan.cn-beijing.maas.aliyuncs.com` 和以 `sk-sp-` 开头的[套餐密钥](https://help.aliyun.com/zh/model-studio/use-chat-client-or-development-tool/)。
+
 ## 模型和价格
 
 先确认站点实际计价币种、单位额度与分组倍率。不要将厂商人民币报价直接填入美元字段。下列设置不提供默认价格。
@@ -14,6 +16,7 @@
 |---|---|---|
 | `fun-asr-realtime` | 可视定价器选择按用量的表达式，使用单一正秒价 `tier("base", u("seconds") * 单价)`，将单价替换为每秒价格数值。清除该模型的按次价和旧模型倍率 | [Fun-ASR](https://help.aliyun.com/zh/model-studio/fun-asr-server-events) 句末确认的累计秒数 |
 | `qwen-audio-3.1-asr-flash-streaming` | 使用倍率模式，显式设置模型倍率与补全倍率，移除该模型的按次价。输入本身就是音频 token，补全倍率为输出与输入单价比 | [Qwen ASR](https://help.aliyun.com/zh/model-studio/qwen-audio-asr-streaming-server-events) 上游累计输入和输出 token |
+| `qwen-audio-3.1-asr-flash-message` | 短语音模型。按该模型原名独立设置模型倍率和补全倍率，移除按次价。Streaming 的定价不会自动生效 | [Qwen ASR Message](https://help.aliyun.com/zh/model-studio/qwen-asr-message-server-events) 上游累计输入和输出 token |
 
 每次任务冻结价格与分组倍率。Fun 的费用按累计秒数乘以秒价、每计价单位的额度和组倍率。Qwen 的额度按输入 token 加上输出 token 乘补全倍率的总和，再乘模型倍率和组倍率。累计量不重复相加。前一秒的预留会随新音频增加，Qwen 每秒按 16 个输入、8 个输出 token 估算预留，最终只按上游实际用量结算。最终额可能超过预留。
 
@@ -30,6 +33,8 @@
 1. 发送原生 `run-task`，模型必须和查询参数一致。使用双工模式，任务组为 audio、任务为 asr、函数为 recognition，格式为 pcm，采样率 16000。
 2. 等待 `task-started` 后实时发送单声道 PCM16 小端二进制。每帧至多 64 KiB，任务至多 33 秒、4096 帧。使用同一个任务 ID 发送 `finish-task`。
 3. 按句修订 `result-generated` 预览。只在收到 `task-finished` 时确认任务成功。断线和取消后网关会尝试结束上游任务并收取最终用量，客户端不要自动重发整段录音。
+
+两个 Qwen 型号都可设置 `keep_dialect=true` 和近场 `vad_model="near_meeting_16k"`。仅 Message 型号须在 `payload.parameters` 中额外设置 `intermediate_result_enabled=true` 以开启实时预览。该型号只在句子最终结果保留方言表达，准确率对照请使用定稿文本。详见 [Message 客户端事件](https://help.aliyun.com/zh/model-studio/qwen-asr-message-client-events)。
 
 ## 验收与回退
 

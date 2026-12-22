@@ -13,10 +13,6 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 )
 
-func IsBailianASRModel(name string) bool {
-	return name == bailianstream.ModelFun || name == bailianstream.ModelQwen
-}
-
 // BailianASRRates holds either a per-second expression or two explicit token
 // ratios. Never fill missing prices from self-use or completion defaults.
 type BailianASRRates struct {
@@ -36,15 +32,15 @@ func GetBailianASRRates(name string) (BailianASRRates, bool) {
 		return BailianASRRates{}, false
 	}
 	mode := billing_setting.GetBillingMode(name)
-	switch name {
-	case bailianstream.ModelFun:
+	switch {
+	case name == bailianstream.ModelFun:
 		expr, ok := billing_setting.GetBillingExpr(name)
 		if !ok || mode != billing_setting.BillingModeTieredExpr || ratio_setting.HasConfiguredModelRatio(name) {
 			return BailianASRRates{}, false
 		}
 		_, err := BailianASRSecondsPrice(name, expr)
 		return BailianASRRates{SecondsExpr: expr}, err == nil
-	case bailianstream.ModelQwen:
+	case bailianstream.IsQwenModel(name):
 		input, output, ok := ratio_setting.GetExactModelRatios(name)
 		return BailianASRRates{ModelRatio: input, CompletionRatio: output}, ok && validASRTokenRates(mode, input, output)
 	}

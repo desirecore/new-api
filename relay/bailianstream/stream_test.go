@@ -29,21 +29,44 @@ func TestEndpointStaysInBeijing(t *testing.T) {
 		"https://evil.example.cn-beijing.maas.aliyuncs.com", "https://x.ap-southeast-1.maas.aliyuncs.com",
 		"https://dashscope.aliyuncs.com/?target=x", "https://dashscope.aliyuncs.com/%2f%2fevil",
 		"https://dashscope.aliyuncs.com/other", "https://127.0.0.1", "https://trial.cn-beijing.maas.aliyuncs.com",
+		"https://token-plan.cn-beijing.maas.aliyuncs.com", "wss://TOKEN-PLAN.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference",
 	} {
 		_, err := endpoint(base)
 		assert.Error(t, err, base)
 	}
 }
 
+func TestChannelKeyExcludesTokenPlan(t *testing.T) {
+	for _, key := range []string{"", " ", "sk-sp-example", " sk-sp-example", "sk-example\r\n"} {
+		assert.False(t, validChannelKey(key))
+	}
+	assert.True(t, validChannelKey("sk-example"))
+	assert.True(t, validChannelKey("sk-example.workspace.suffix"))
+}
+
 func TestTaskCommands(t *testing.T) {
 	const run = `{"header":{"action":"run-task","task_id":"` + testTask + `","streaming":"duplex"},"payload":{"task_group":"audio","task":"asr","function":"recognition","model":"fun-asr-realtime","parameters":{"format":"pcm","sample_rate":16000,"language_hints":["zh"],"max_sentence_silence":200},"input":{}}}`
 	const finish = `{"header":{"action":"finish-task","task_id":"` + testTask + `","streaming":"duplex"},"payload":{"input":{}}}`
 	qwen := strings.NewReplacer(ModelFun, ModelQwen, `"language_hints":["zh"]`, `"keep_dialect":false,"vad_model":"near_meeting_16k"`).Replace(run)
-	for _, valid := range []struct{ data, model, id string }{{run, ModelFun, ""}, {qwen, ModelQwen, ""}, {finish, ModelQwen, testTask}} {
+	message := strings.NewReplacer(ModelQwen, ModelQwenMessage, `"keep_dialect":false`, `"keep_dialect":true,"intermediate_result_enabled":true`).Replace(qwen)
+	for _, valid := range []struct{ data, model, id string }{
+		{run, ModelFun, ""}, {qwen, ModelQwen, ""}, {message, ModelQwenMessage, ""}, {finish, ModelQwen, testTask},
+	} {
 		id, encoded, err := command([]byte(valid.data), valid.model, valid.id)
 		require.NoError(t, err)
 		assert.Equal(t, testTask, id)
 		assert.JSONEq(t, valid.data, string(encoded))
+	}
+	for _, invalid := range []struct{ data, model string }{
+		{strings.Replace(qwen, ModelQwen, ModelQwenMessage, 1), ModelQwenMessage},
+		{strings.Replace(message, `"intermediate_result_enabled":true`, `"intermediate_result_enabled":false`, 1), ModelQwenMessage},
+		{strings.Replace(message, `"intermediate_result_enabled":true`, `"intermediate_result_enabled":"true"`, 1), ModelQwenMessage},
+		{strings.Replace(message, ModelQwenMessage, ModelQwen, 1), ModelQwen},
+		{strings.Replace(run, `"language_hints":["zh"]`, `"intermediate_result_enabled":true`, 1), ModelFun},
+		{message, ModelQwen},
+	} {
+		_, _, err := command([]byte(invalid.data), invalid.model, "")
+		require.Error(t, err)
 	}
 	for _, invalid := range []struct{ old, new string }{
 		{ModelFun, ModelQwen}, {"run-task", "finish-task"}, {"16000", "8000"}, {"pcm", "wav"},

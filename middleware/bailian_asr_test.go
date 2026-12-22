@@ -15,6 +15,8 @@ func TestBailianASRAdmission(t *testing.T) {
 	for _, tc := range []struct{ query, model string }{
 		{"?model=" + bailianstream.ModelFun, bailianstream.ModelFun},
 		{"?model=" + bailianstream.ModelQwen, bailianstream.ModelQwen},
+		{"?model=" + bailianstream.ModelQwenMessage, bailianstream.ModelQwenMessage},
+		{"?model=" + bailianstream.ModelQwenMessage + "-alias", ""},
 		{"", ""}, {"?model=whisper-1", ""},
 		{"?model=" + bailianstream.ModelFun + "&model=" + bailianstream.ModelQwen, ""},
 		{"?model=" + bailianstream.ModelFun + "&group=vip", ""},

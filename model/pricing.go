@@ -127,7 +127,7 @@ func GetModelSupportEndpointTypes(model string) []constant.EndpointType {
 }
 
 func getPricingEndpointTypesForAbility(ability AbilityWithChannel, advancedCustomConfigs map[int]*dto.AdvancedCustomConfig) []constant.EndpointType {
-	if ability.ChannelType == constant.ChannelTypeAli && IsBailianASRModel(ability.Model) {
+	if ability.ChannelType == constant.ChannelTypeAli && bailianstream.SupportsModel(ability.Model) {
 		return []constant.EndpointType{constant.EndpointTypeBailianASRStream}
 	}
 	if !pricingUsesRelayRoutes(ability.ChannelType) {
@@ -384,7 +384,7 @@ func updatePricing() {
 			pricing.Tags = meta.Tags
 			pricing.VendorID = meta.VendorID
 		}
-		if IsBailianASRModel(model) {
+		if bailianstream.SupportsModel(model) {
 			rates, configured := GetBailianASRRates(model)
 			if !configured {
 				continue

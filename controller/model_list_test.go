@@ -520,6 +520,7 @@ func TestListModelsBailianASRRequiresExplicitPricingEvenInSelfUseMode(t *testing
 	require.NoError(t, db.Create(&[]model.Ability{
 		{Group: "default", Model: name, ChannelId: 1, Enabled: true},
 		{Group: "default", Model: bailianstream.ModelFun, ChannelId: 1, Enabled: true},
+		{Group: "default", Model: bailianstream.ModelQwenMessage, ChannelId: 1, Enabled: true},
 		{Group: "default", Model: "generic-unpriced", ChannelId: 1, Enabled: true},
 	}).Error)
 	list := func() map[string]struct{} {
@@ -533,6 +534,10 @@ func TestListModelsBailianASRRequiresExplicitPricingEvenInSelfUseMode(t *testing
 	require.Equal(t, map[string]struct{}{"generic-unpriced": {}}, list())
 	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(common.GetJsonString(map[string]float64{name: 0.75})))
 	require.Equal(t, map[string]struct{}{"generic-unpriced": {}, name: {}}, list())
+	const message = bailianstream.ModelQwenMessage
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(common.GetJsonString(map[string]float64{name: 3, message: 1})))
+	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(common.GetJsonString(map[string]float64{name: 0.75, message: 0.5})))
+	require.Equal(t, map[string]struct{}{"generic-unpriced": {}, name: {}, message: {}}, list())
 }
 
 func TestListModelsUsesAdvancedCustomEndpointTypesFromPricingCache(t *testing.T) {

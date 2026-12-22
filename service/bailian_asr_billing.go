@@ -63,8 +63,8 @@ func PrepareBailianASR(c *gin.Context, info *relaycommon.RelayInfo) (*BailianASR
 	// upstream socket. Never interpret a legacy per-call price as a second.
 	b := &BailianASRBilling{ctx: c, info: info}
 	price := types.PriceData{GroupRatioInfo: group, ModelPrice: -1}
-	switch name {
-	case bailianstream.ModelFun:
+	switch {
+	case name == bailianstream.ModelFun:
 		expr := rates.SecondsExpr
 		if !validASRRate(common.QuotaPerUnit) {
 			return nil, priceError()
@@ -83,7 +83,7 @@ func PrepareBailianASR(c *gin.Context, info *relaycommon.RelayInfo) (*BailianASR
 		b.seconds.EstimatedQuotaAfterGroup = initial.ActualQuotaAfterGroup
 		b.seconds.EstimatedTier = initial.MatchedTier
 		price.QuotaToPreConsume = initial.ActualQuotaAfterGroup
-	case bailianstream.ModelQwen:
+	case bailianstream.IsQwenModel(name):
 		price.ModelRatio = rates.ModelRatio
 		price.CompletionRatio = rates.CompletionRatio
 		// The configured base unit already is an audio input token.

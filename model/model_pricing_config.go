@@ -182,7 +182,7 @@ func effectiveModelPricing(values map[string]map[string]any, name string) Pricin
 		}
 	}
 	mode, _ := result["billing_setting.billing_mode"].(string)
-	if name == bailianstream.ModelQwen {
+	if bailianstream.IsQwenModel(name) {
 		if _, explicit := result["billing_setting.billing_mode"]; !explicit {
 			mode = billing_setting.BillingModeRatio
 		}
@@ -284,7 +284,7 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 		// Show enabled ASR models to administrators before their first
 		// price is configured. This supplies no default price.
 		for _, name := range GetEnabledModels() {
-			if _, builtin := builtins[name]; builtin || IsBailianASRModel(name) {
+			if _, builtin := builtins[name]; builtin || bailianstream.SupportsModel(name) {
 				nameSet[name] = true
 			}
 		}

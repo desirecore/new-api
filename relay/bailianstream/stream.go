@@ -94,7 +94,7 @@ func Run(ctx context.Context, downstream *websocket.Conn, options Options) (usag
 		return usage, errReserve
 	}
 	target, targetErr := endpoint(options.BaseURL)
-	if targetErr != nil || strings.TrimSpace(options.APIKey) == "" || strings.ContainsAny(options.APIKey, "\r\n") {
+	if targetErr != nil || !validChannelKey(options.APIKey) {
 		return usage, errProvider
 	}
 

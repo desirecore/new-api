@@ -155,6 +155,31 @@ func TestBailianASRTokensUseUpstreamCumulativeSnapshot(t *testing.T) {
 	assert.Equal(t, 0.75, other["completion_ratio"])
 }
 
+func TestBailianASRMessageUsesIndependentTokenRates(t *testing.T) {
+	const name = bailianstream.ModelQwenMessage
+	c, info := asrBillingFixture(t, name, 1000)
+	// The fixture prices the streaming model. Neither rate may be inherited.
+	_, err := PrepareBailianASR(c, info)
+	require.Error(t, err)
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(common.GetJsonString(map[string]float64{name: 1})))
+	_, err = PrepareBailianASR(c, info)
+	require.Error(t, err)
+	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(common.GetJsonString(map[string]float64{name: 0.5})))
+	b, err := PrepareBailianASR(c, info)
+	require.NoError(t, err)
+	// Published Message task-finished usage. The final cumulative amount wins.
+	u := bailianstream.Usage{Duration: 6, InputTokens: 80, OutputTokens: 16, TotalTokens: 96}
+	require.NoError(t, b.Reserve(u))
+	require.NoError(t, b.Finish(u))
+	require.Equal(t, int64(1), countLogs(t))
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, name, log.ModelName)
+	assert.Equal(t, 132, log.Quota) // (80 + 16 × 0.5) × 1 × 1.5
+	assert.Equal(t, 868, getUserQuota(t, 1))
+	assert.Equal(t, 868, getTokenRemainQuota(t, 2))
+}
+
 func TestBailianASRInvalidOrMissingUsageRefundsAllReservations(t *testing.T) {
 	c, info := asrBillingFixture(t, bailianstream.ModelQwen, 50)
 	b, err := PrepareBailianASR(c, info)
