@@ -1,6 +1,7 @@
 package common
 
 import (
+	"bytes"
 	"errors"
 	"mime"
 	"strings"
@@ -34,9 +35,14 @@ func PrepareRelayResponse(w gin.ResponseWriter) error {
 	if options := h.Values("X-Content-Type-Options"); len(options) != 1 || options[0] != "nosniff" {
 		h.Set("X-Content-Type-Options", "nosniff")
 	}
-	if !dataType {
+	mediaType, _, _ := strings.Cut(h.Get("Content-Type"), ";")
+	if !dataType || strings.EqualFold(strings.TrimSpace(mediaType), "application/octet-stream") {
+		// Unclassified bytes must download, even when an upstream requested
+		// inline display or attached a charset to a generic binary type.
 		h.Set("Content-Type", "application/octet-stream")
-		h.Set("Content-Disposition", "attachment")
+		if disposition, _, err := mime.ParseMediaType(h.Get("Content-Disposition")); err != nil || disposition != "attachment" || len(h.Values("Content-Disposition")) != 1 {
+			h.Set("Content-Disposition", "attachment")
+		}
 	}
 	return nil
 }
@@ -58,6 +64,9 @@ func relayDataType(value string) bool {
 		"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp":
 		return true
 	}
+	if strings.HasSuffix(mediaType, "+xml") {
+		return false
+	}
 	return strings.HasPrefix(mediaType, "audio/") || strings.HasPrefix(mediaType, "video/") ||
 		(strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+json"))
 }
@@ -68,7 +77,14 @@ func WriteRelayBytes(w gin.ResponseWriter, data []byte) (int, error) {
 	if err := PrepareRelayResponse(w); err != nil {
 		return 0, err
 	}
-	return w.Write(data)
+	// Commit the checked MIME type before handing a body to net/http.
+	// Reader.WriteTo reports io.ErrShortWrite if a downstream wrapper
+	// accepted only a prefix, so capture and billing see the actual count.
+	if !w.Written() {
+		w.WriteHeaderNow()
+	}
+	n, err := bytes.NewReader(data).WriteTo(w)
+	return int(n), err
 }
 
 // WriteRelayString uses Gin's string path without copying each stream chunk.
@@ -76,5 +92,9 @@ func WriteRelayString(w gin.ResponseWriter, data string) (int, error) {
 	if err := PrepareRelayResponse(w); err != nil {
 		return 0, err
 	}
-	return w.WriteString(data)
+	if !w.Written() {
+		w.WriteHeaderNow()
+	}
+	n, err := strings.NewReader(data).WriteTo(w)
+	return int(n), err
 }

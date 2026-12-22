@@ -925,6 +925,8 @@ func TestCaptureCommitsDataHeadersBeforeBody(t *testing.T) {
 		{"audio", "audio/mpeg", "audio/mpeg"},
 		{"untyped", "", "application/octet-stream"},
 		{"document", "text/html", "application/octet-stream"},
+		{"generic", "application/octet-stream; charset=utf-8", "application/octet-stream"},
+		{"document subtype", "video/example+xml", "application/octet-stream"},
 	} {
 		for _, commit := range []string{"body", "flush", "header"} {
 			t.Run(test.name+"/"+commit, func(t *testing.T) {
