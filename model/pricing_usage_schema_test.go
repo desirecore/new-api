@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/relay/bailianstream"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
@@ -17,6 +18,78 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestBailianASRSecondsPricing(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	require.NoError(t, DB.AutoMigrate(&Option{}))
+	saved := config.GlobalConfig.ExportAllConfigs()
+	prices, ratios := ratio_setting.ModelPrice2JSONString(), ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices))
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(ratios))
+	})
+	const name = bailianstream.ModelFun
+	const expr = `tier("base", u("seconds") * 0.00033)`
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString("{}"))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString("{}"))
+	insertPricingEndpointChannel(t, 951, constant.ChannelTypeAli, dto.ChannelOtherSettings{})
+	insertPricingEndpointAbility(t, 951, name)
+	insertPricingEndpointAbility(t, 951, bailianstream.ModelQwen)
+	snapshot, err := GetModelPricingSnapshot(nil)
+	require.NoError(t, err)
+	idx := slices.IndexFunc(snapshot.Entries, func(entry ModelPricingEntry) bool { return entry.ModelName == name })
+	require.NotEqual(t, -1, idx)
+	field := snapshot.Entries[idx].UsageSchema["seconds"]
+	assert.Equal(t, "second", field.Unit)
+	assert.Equal(t, "number", field.Type)
+	assert.Equal(t, "语音识别单价", field.Description["zh"])
+
+	unpriced, err := PreviewModelPricing(name, PricingValues{})
+	require.NoError(t, err)
+	assert.Empty(t, unpriced)
+	draft := PricingValues{"billing_setting.billing_mode": "tiered_expr", "billing_setting.billing_expr": expr}
+	effective, err := PreviewModelPricing(name, draft)
+	require.NoError(t, err)
+	assert.Equal(t, expr, effective["billing_setting.billing_expr"])
+	assert.NotContains(t, effective, "ModelPrice")
+	for _, bad := range []string{
+		`tier("base", u("seconds") * 0)`,
+		`tier("base", u("seconds") * -1)`,
+		`tier("base", u("seconds") * 1e999)`,
+		`tier("base", u("seconds") * 1 + 2)`,
+		`tier("base", u("minutes") * 1)`,
+		`tier("base", fixed(0.2))`,
+		`tier("base", p * 2)`,
+	} {
+		assert.Error(t, ValidateModelPricing(name, PricingValues{"billing_setting.billing_expr": bad}), bad)
+	}
+	assert.Error(t, ValidateModelPricing(name, PricingValues{"ModelPrice": 0.1}))
+	assert.Error(t, ValidateModelPricing(name, PricingValues{"ModelRatio": 3.0}))
+	assert.Error(t, ValidateModelPricing(bailianstream.ModelQwen, draft))
+	assert.NoError(t, ValidateModelPricing("fun-asr-realtime-legacy", PricingValues{"ModelPrice": 0.1}))
+
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.billing_mode": `{"fun-asr-realtime":"tiered_expr"}`,
+		"billing_setting.billing_expr": `{"fun-asr-realtime":"tier(\"base\", u(\"seconds\") * 0.00033)"}`,
+	}))
+	InvalidatePricingCache()
+	catalog := pricingByModel(GetPricing())
+	require.Contains(t, catalog, name)
+	assert.Equal(t, field, catalog[name].BillingUsageSchema["seconds"])
+	assert.Equal(t, "tiered_expr", catalog[name].BillingMode)
+	assert.Equal(t, expr, catalog[name].BillingExpr)
+	assert.NotEqual(t, 1, catalog[name].QuotaType)
+	require.Contains(t, catalog, bailianstream.ModelQwen)
+	assert.Empty(t, catalog[bailianstream.ModelQwen].BillingUsageSchema)
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"fun-asr-realtime":0.1}`))
+	InvalidatePricingCache()
+	assert.NotContains(t, pricingByModel(GetPricing()), name)
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString("{}"))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"fun-asr-realtime":3}`))
+	InvalidatePricingCache()
+	assert.NotContains(t, pricingByModel(GetPricing()), name)
+}
 
 func pricingUsagePluginSource(version, usageSchema string) string {
 	return fmt.Sprintf(`

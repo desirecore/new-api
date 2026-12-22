@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/relay/bailianstream"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -428,7 +429,15 @@ func updatePricing() {
 				usageModel = target.Declared
 			}
 		}
-		if ok && plugin != nil {
+		if model == bailianstream.ModelFun {
+			// Do not advertise a per-request, token or missing price for a
+			// route that only accepts an explicit duration expression.
+			if _, err := BailianASRSecondsPrice(model, pricing.BillingExpr); err != nil || findPrice ||
+				ratio_setting.HasConfiguredModelRatio(model) {
+				continue
+			}
+			pricing.BillingUsageSchema = bailianASRUsageSchema()
+		} else if ok && plugin != nil {
 			usageSchema, usageExamples := plugin.Meta.UsageForModel(usageModel)
 			pricing.BillingUsageSchema = jsplugin.CloneUsageSchema(usageSchema)
 			pricing.BillingUsageExamples = jsplugin.CloneUsageExamples(usageExamples)
