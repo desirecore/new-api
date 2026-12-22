@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"errors"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -929,7 +930,7 @@ func (c *pdfCheck) run() error {
 	}
 	offset, visited := start.value, map[int64]bool{}
 	for sections := 0; ; sections++ {
-		if offset < 0 || offset >= int64(len(c.data)) || visited[offset] || sections == maxPDFXrefSections {
+		if visited[offset] || sections == maxPDFXrefSections {
 			return errPDFSyntax
 		}
 		visited[offset] = true
@@ -1000,10 +1001,21 @@ func lastLine(data []byte, word string) int {
 	}
 }
 
+// PDF offsets are int64, but the lexer uses a native-width byte index.
+func (c *pdfCheck) lexerAt(offset int64) (pdfLexer, bool) {
+	if offset < 0 || offset > math.MaxInt || offset >= int64(len(c.data)) {
+		return pdfLexer{}, false
+	}
+	return pdfLexer{data: c.data, pos: int(offset)}, true
+}
+
 // section reads the cross-reference table or stream at offset into the
 // table and returns its trailer dictionary.
 func (c *pdfCheck) section(offset int64) (map[string]any, error) {
-	lexer := pdfLexer{data: c.data, pos: int(offset)}
+	lexer, ok := c.lexerAt(offset)
+	if !ok {
+		return nil, errPDFSyntax
+	}
 	token := lexer.next()
 	if token.kind == 'k' && string(token.text) == "xref" {
 		for {
@@ -1180,10 +1192,10 @@ func (c *pdfCheck) resolve(value any) (any, error) {
 	if entry.inStream {
 		return nil, errPDFSyntax
 	}
-	if entry.offset <= 0 || entry.offset >= int64(len(c.data)) {
+	lexer, ok := c.lexerAt(entry.offset)
+	if !ok || entry.offset == 0 {
 		return nil, nil
 	}
-	lexer := pdfLexer{data: c.data, pos: int(entry.offset)}
 	number, generation, keyword := lexer.next(), lexer.next(), lexer.next()
 	if number.kind != 'i' || number.value != reference.number || generation.kind != 'i' || keyword.kind != 'k' || string(keyword.text) != "obj" {
 		return nil, nil
@@ -1203,10 +1215,10 @@ func (c *pdfCheck) resolve(value any) (any, error) {
 // object reads one object the table places in the file, which the library
 // may read later: its values within maxPDFObjectValues.
 func (c *pdfCheck) object(number, offset int64) error {
-	if offset <= 0 || offset >= int64(len(c.data)) {
+	lexer, ok := c.lexerAt(offset)
+	if !ok || offset == 0 {
 		return nil
 	}
-	lexer := pdfLexer{data: c.data, pos: int(offset)}
 	if token := lexer.next(); token.kind != 'i' || token.value != number {
 		// The library refuses an object that is not where its table says.
 		return nil
@@ -1234,10 +1246,10 @@ func (c *pdfCheck) objectStream(number int64) (int64, error) {
 		// in turn be read out of this one, without end.
 		return -1, errPDFSyntax
 	}
-	if entry.offset <= 0 || entry.offset >= int64(len(c.data)) {
+	lexer, ok := c.lexerAt(entry.offset)
+	if !ok || entry.offset == 0 {
 		return -1, nil
 	}
-	lexer := pdfLexer{data: c.data, pos: int(entry.offset)}
 	if token := lexer.next(); token.kind != 'i' || token.value != number {
 		return -1, nil
 	}

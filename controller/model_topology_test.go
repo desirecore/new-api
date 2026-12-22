@@ -37,6 +37,14 @@ func TestModelTopologyDatabaseMatrix(t *testing.T) {
 				{Name: "space", Group: " premium", Models: " raw ", Status: 1},
 			}).Error)
 			require.NoError(t, db.Create(&[]model.Ability{{Group: "premium", Model: "org/model", ChannelId: 1, Enabled: false}, {Group: "orphan", Model: "ghost", ChannelId: 999, Enabled: true}}).Error)
+			configured, err := model.IsModelConfiguredForGroups([]string{"other", "premium"}, "org/model@thinking:on")
+			require.NoError(t, err)
+			assert.True(t, configured, "disabled abilities still count under the routing name")
+			for _, groups := range [][]string{nil, {}, {"other"}} {
+				configured, err = model.IsModelConfiguredForGroups(groups, "org/model")
+				require.NoError(t, err)
+				assert.False(t, configured)
+			}
 			groups, err := service.GetModelTopologyGroups()
 			require.NoError(t, err)
 			names := []string{}

@@ -104,12 +104,22 @@ type streamResponseWriter struct {
 
 func (w *streamResponseWriter) Write(p []byte) (int, error) {
 	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(w.budget.Deadline(time.Now(), len(p)))
-	return w.ResponseWriter.Write(p)
+	return relaycommon.WriteRelayBytes(w.ResponseWriter, p)
 }
 
 func (w *streamResponseWriter) WriteString(s string) (int, error) {
 	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(w.budget.Deadline(time.Now(), len(s)))
-	return w.ResponseWriter.WriteString(s)
+	return relaycommon.WriteRelayString(w.ResponseWriter, s)
+}
+
+func (w *streamResponseWriter) WriteHeaderNow() {
+	relaycommon.PrepareRelayResponse(w.ResponseWriter)
+	w.ResponseWriter.WriteHeaderNow()
+}
+
+func (w *streamResponseWriter) Flush() {
+	relaycommon.PrepareRelayResponse(w.ResponseWriter)
+	w.ResponseWriter.Flush()
 }
 
 // Unwrap lets http.ResponseController reach the connection.

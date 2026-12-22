@@ -187,6 +187,20 @@ func TestViduVideosProtocolTakesAnyModel(t *testing.T) {
 			wantFacts: map[string]any{"duration": float64(5), "resolution": "1080p"},
 		},
 		{
+			name:      "asterisk separates the width and height",
+			body:      map[string]any{"model": "viduq5", "prompt": "a cat", "size": "1920*1080"},
+			wantURL:   "https://api.vidu.example/ent/v2/text2video",
+			wantBody:  map[string]any{"model": "viduq5", "prompt": "a cat", "duration": float64(5), "resolution": "1080p"},
+			wantFacts: map[string]any{"duration": float64(5), "resolution": "1080p"},
+		},
+		{
+			name:      "extra dimensions keep the default resolution",
+			body:      map[string]any{"model": "viduq5", "prompt": "a cat", "size": "1920*1080*2"},
+			wantURL:   "https://api.vidu.example/ent/v2/text2video",
+			wantBody:  map[string]any{"model": "viduq5", "prompt": "a cat", "duration": float64(5), "resolution": "720p"},
+			wantFacts: map[string]any{"duration": float64(5), "resolution": "720p"},
+		},
+		{
 			name:      "a model the endpoint does not list",
 			body:      map[string]any{"model": "viduq2", "prompt": "a cat", "input_reference": "https://cdn.example/a.png", "seconds": "8"},
 			wantURL:   "https://api.vidu.example/ent/v2/img2video",

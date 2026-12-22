@@ -914,6 +914,45 @@ func TestReportSuccess(t *testing.T) {
 	assert.Empty(t, received)
 }
 
+func TestCaptureCommitsDataHeadersBeforeBody(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		contentType string
+		want        string
+	}{
+		{"json", "application/problem+json; charset=utf-8", "application/problem+json; charset=utf-8"},
+		{"stream", "text/event-stream; charset=utf-8", "text/event-stream; charset=utf-8"},
+		{"audio", "audio/mpeg", "audio/mpeg"},
+		{"untyped", "", "application/octet-stream"},
+		{"document", "text/html", "application/octet-stream"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			capture := &responseCapture{ResponseWriter: c.Writer}
+			if test.contentType != "" {
+				capture.Header().Set("Content-Type", test.contentType)
+			}
+			capture.WriteHeader(http.StatusAccepted)
+			capture.Flush()
+			assert.True(t, recorder.Flushed)
+			assert.Equal(t, http.StatusAccepted, recorder.Code)
+			assert.Equal(t, test.want, recorder.Result().Header.Get("Content-Type"))
+			assert.Equal(t, "nosniff", recorder.Result().Header.Get("X-Content-Type-Options"))
+			text := "A < B & C"
+			n, err := capture.WriteString(text)
+			require.NoError(t, err)
+			assert.Equal(t, len(text), n)
+			n, err = capture.Write([]byte("\n"))
+			require.NoError(t, err)
+			assert.Equal(t, 1, n)
+			assert.Equal(t, text+"\n", recorder.Body.String())
+			assert.Equal(t, recorder.Body.Bytes(), capture.kept)
+			assert.Equal(t, int64(recorder.Body.Len()), capture.written)
+		})
+	}
+}
+
 // The record carries the error the client received, SSE events, and what a
 // capture past 1 MiB keeps.
 func TestReportResponses(t *testing.T) {
@@ -1284,6 +1323,8 @@ func TestReplyUnchecked(t *testing.T) {
 			_, _ = c.Writer.Write([]byte(test.body))
 			finish()
 			assert.Equal(t, test.body, recorder.Body.String())
+			assert.Equal(t, test.header["Content-Type"], recorder.Result().Header.Get("Content-Type"))
+			assert.Equal(t, "nosniff", recorder.Result().Header.Get("X-Content-Type-Options"))
 			require.Len(t, info.RequestPluginRecord, 1)
 			assert.Equal(t, relaycommon.RequestPluginRecord{Plugin: "rp-reply", Name: map[string]string{"en": "Reply"}, Stage: StageReply, Unchecked: true}, info.RequestPluginRecord[0])
 			assert.Equal(t, "unchecked", stepOf(t, info.RequestPluginSteps, "mask", StageReply).Action)
@@ -1316,6 +1357,8 @@ func TestReplyStreamHoldsTextAcrossChunks(t *testing.T) {
 	first := chatChunk("The first part of this answer is long enough to check. The sec", "")
 	write(first[:20])
 	write(first[20:])
+	assert.Equal(t, "text/event-stream", recorder.Result().Header.Get("Content-Type"))
+	assert.Equal(t, "nosniff", recorder.Result().Header.Get("X-Content-Type-Options"))
 	// The text before the hold went out at once.
 	assert.Contains(t, chatText(recorder.Body.String()), "The first part")
 	assert.NotContains(t, chatText(recorder.Body.String()), "The sec")

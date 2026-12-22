@@ -828,6 +828,7 @@ func (w *replyWriter) WriteHeaderNow() {
 		w.decide()
 	}
 	if w.mode != replyWhole {
+		relaycommon.PrepareRelayResponse(w.ResponseWriter)
 		w.ResponseWriter.WriteHeaderNow()
 	}
 }
@@ -853,7 +854,7 @@ func (w *replyWriter) Write(data []byte) (int, error) {
 		}
 		return len(data), nil
 	}
-	return w.ResponseWriter.Write(data)
+	return relaycommon.WriteRelayBytes(w.ResponseWriter, data)
 }
 
 func (w *replyWriter) WriteString(text string) (int, error) {
@@ -866,6 +867,7 @@ func (w *replyWriter) Flush() {
 	if w.mode == replyUndecided || w.mode == replyWhole || w.stopped {
 		return
 	}
+	relaycommon.PrepareRelayResponse(w.ResponseWriter)
 	w.ResponseWriter.Flush()
 }
 
@@ -948,14 +950,14 @@ func (w *replyWriter) finishWhole() {
 		header.Set("Content-Type", "application/json; charset=utf-8")
 		header.Set("Content-Length", strconv.Itoa(len(encoded)))
 		w.ResponseWriter.WriteHeader(apiErr.StatusCode)
-		_, _ = w.ResponseWriter.Write(encoded)
+		_, _ = relaycommon.WriteRelayBytes(w.ResponseWriter, encoded)
 		return
 	}
 	if w.ResponseWriter.Header().Get("Content-Length") != "" {
 		w.ResponseWriter.Header().Set("Content-Length", strconv.Itoa(len(answer)))
 	}
 	w.ResponseWriter.WriteHeader(status)
-	_, _ = w.ResponseWriter.Write(answer)
+	_, _ = relaycommon.WriteRelayBytes(w.ResponseWriter, answer)
 }
 
 // stopError is the error the client gets for the stop, and logs a failure.
@@ -1141,7 +1143,7 @@ func (w *replyWriter) out(data []byte) {
 		w.socket(data)
 		return
 	}
-	_, _ = w.ResponseWriter.Write(data)
+	_, _ = relaycommon.WriteRelayBytes(w.ResponseWriter, data)
 }
 
 // eventFields reads the text of a stream event in the client's format: delta
@@ -1480,9 +1482,9 @@ func (w *replyWriter) stopStream() {
 	apiErr := w.stopError()
 	encoded, _ := common.Marshal(replyErrorBody(w.c, w.format, apiErr))
 	if w.format == types.RelayFormatClaude {
-		_, _ = w.ResponseWriter.Write([]byte("event: error\ndata: " + string(encoded) + "\n\n"))
+		_, _ = relaycommon.WriteRelayBytes(w.ResponseWriter, []byte("event: error\ndata: "+string(encoded)+"\n\n"))
 	} else {
-		_, _ = w.ResponseWriter.Write([]byte("data: " + string(encoded) + "\n\ndata: [DONE]\n\n"))
+		_, _ = relaycommon.WriteRelayBytes(w.ResponseWriter, []byte("data: "+string(encoded)+"\n\ndata: [DONE]\n\n"))
 	}
 	w.ResponseWriter.Flush()
 	w.sync()

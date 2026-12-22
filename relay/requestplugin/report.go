@@ -78,7 +78,7 @@ func (w *responseCapture) event(message []byte) {
 }
 
 func (w *responseCapture) Write(data []byte) (int, error) {
-	n, err := w.ResponseWriter.Write(data)
+	n, err := relaycommon.WriteRelayBytes(w.ResponseWriter, data)
 	w.mu.Lock()
 	w.written += int64(n)
 	w.kept = append(w.kept, data[:min(n, maxReportResponseBytes-len(w.kept))]...)
@@ -87,12 +87,22 @@ func (w *responseCapture) Write(data []byte) (int, error) {
 }
 
 func (w *responseCapture) WriteString(text string) (int, error) {
-	n, err := w.ResponseWriter.WriteString(text)
+	n, err := relaycommon.WriteRelayString(w.ResponseWriter, text)
 	w.mu.Lock()
 	w.written += int64(n)
 	w.kept = append(w.kept, text[:min(n, maxReportResponseBytes-len(w.kept))]...)
 	w.mu.Unlock()
 	return n, err
+}
+
+func (w *responseCapture) WriteHeaderNow() {
+	relaycommon.PrepareRelayResponse(w.ResponseWriter)
+	w.ResponseWriter.WriteHeaderNow()
+}
+
+func (w *responseCapture) Flush() {
+	relaycommon.PrepareRelayResponse(w.ResponseWriter)
+	w.ResponseWriter.Flush()
 }
 
 // Unwrap lets http.ResponseController reach the connection.

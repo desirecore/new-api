@@ -178,6 +178,26 @@ describe('fetchPluginIconDataUri for files named by their digest', () => {
     assert.ok(png?.startsWith('data:image/png;base64,'))
   })
 
+  test('allows XML and consecutive comments before the SVG root', async () => {
+    const source = '<?xml version="1.0"?>\n<!-- logo -->\n<!-- v1\n --> <svg/>'
+    assert.equal(
+      await fetchPluginIconDataUri(url, { fetchImpl: respond(source) }),
+      `data:image/svg+xml;base64,${btoa(source)}`
+    )
+  })
+
+  test('rejects stray text between comments and unfinished comments', async () => {
+    for (const source of [
+      '<!-- logo --> text <!-- v1 --><svg/>',
+      '<!-- logo <svg/>',
+    ]) {
+      assert.equal(
+        await fetchPluginIconDataUri(url, { fetchImpl: respond(source) }),
+        null
+      )
+    }
+  })
+
   test('drops a file that is neither svg nor png', async () => {
     assert.equal(
       await fetchPluginIconDataUri(url, {

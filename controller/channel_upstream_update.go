@@ -335,8 +335,8 @@ func sanitizeAdvancedCustomRequestError(err error, key string, requestURL string
 	return errors.New(message)
 }
 
-func getFetchModelsResponseBody(method string, requestURL string, channel *model.Channel, headers http.Header) ([]byte, error) {
-	response, err := sendFetchModelsRequest(method, requestURL, channel, headers)
+func getFetchModelsResponseBody(requestURL string, channel *model.Channel, headers http.Header, preview bool) ([]byte, error) {
+	response, err := sendFetchModelsRequest(requestURL, channel, headers, preview)
 	if err != nil {
 		return nil, err
 	}
@@ -353,10 +353,18 @@ func readFetchModelsResponse(response *http.Response) ([]byte, error) {
 
 // sendFetchModelsRequest sends a model list request through the channel's
 // proxy and TLS setting. The caller closes the response body.
-func sendFetchModelsRequest(method string, requestURL string, channel *model.Channel, headers http.Header) (*http.Response, error) {
-	request, err := http.NewRequest(method, requestURL, nil)
-	if err != nil {
-		return nil, err
+func sendFetchModelsRequest(requestURL string, channel *model.Channel, headers http.Header, preview bool) (*http.Response, error) {
+	request, err := http.NewRequest(http.MethodGet, requestURL, nil)
+	if err != nil || request.URL.Hostname() == "" || request.URL.User != nil ||
+		(request.URL.Scheme != "http" && request.URL.Scheme != "https") {
+		return nil, errors.New("invalid model list URL")
+	}
+	// Validate the final URL, including an absolute advanced-custom route.
+	// Saved, operator-managed channels can legitimately use private networks.
+	if preview {
+		if err := service.ValidateSSRFProtectedFetchURL(request.URL.String()); err != nil {
+			return nil, errors.New("model list URL blocked by fetch policy")
+		}
 	}
 	for name, values := range headers {
 		for _, value := range values {
@@ -367,14 +375,40 @@ func sendFetchModelsRequest(method string, requestURL string, channel *model.Cha
 		}
 	}
 	setting := channel.GetSetting()
-	client, err := service.GetHttpClientWithProxySettings(setting.Proxy, setting)
-	if err != nil {
-		return nil, err
+	var client *http.Client
+	if preview && strings.TrimSpace(setting.Proxy) == "" {
+		client = service.GetSSRFProtectedHTTPClient()
+		if client == nil {
+			return nil, errors.New("model list HTTP client is not initialized")
+		}
+	} else {
+		client, err = service.GetHttpClientWithProxySettings(setting.Proxy, setting)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return client.Do(request)
+	// Never forward channel credentials to a different origin.
+	modelClient := *client
+	modelClient.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if next.URL.Scheme != request.URL.Scheme || !strings.EqualFold(next.URL.Host, request.URL.Host) || next.URL.User != nil {
+			return http.ErrUseLastResponse
+		}
+		if client.CheckRedirect != nil {
+			return client.CheckRedirect(next, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return modelClient.Do(request)
 }
 
 func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
+	return fetchChannelModelIDs(channel, false)
+}
+
+func fetchChannelModelIDs(channel *model.Channel, preview bool) ([]string, error) {
 	if channel.Type == constant.ChannelTypeTaskPlugin {
 		plugin, ok := jsplugin.DefaultRegistry.Get(channel.GetSetting().TaskPluginKey)
 		if !ok {
@@ -415,7 +449,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 	}
 
 	if constant.IsAdvancedCustomChannel(channel.Type) {
-		return fetchAdvancedCustomUpstreamModelIDs(channel, baseURL)
+		return fetchAdvancedCustomUpstreamModelIDs(channel, baseURL, preview)
 	}
 
 	if channel.Type == constant.ChannelTypeCodex {
@@ -462,7 +496,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 		return nil, sanitizeFetchModelsError(err, key)
 	}
 
-	body, err := getFetchModelsResponseBody(http.MethodGet, url, channel, headers)
+	body, err := getFetchModelsResponseBody(url, channel, headers, preview)
 	if err != nil {
 		return nil, sanitizeAdvancedCustomRequestError(err, key, url)
 	}
@@ -480,7 +514,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 	return normalizeModelNames(ids), nil
 }
 
-func fetchAdvancedCustomUpstreamModelIDs(channel *model.Channel, baseURL string) ([]string, error) {
+func fetchAdvancedCustomUpstreamModelIDs(channel *model.Channel, baseURL string, preview bool) ([]string, error) {
 	key, _, apiErr := channel.GetNextEnabledKey()
 	if apiErr != nil {
 		return nil, fmt.Errorf("failed to get channel key: %w", apiErr)
@@ -508,7 +542,7 @@ func fetchAdvancedCustomUpstreamModelIDs(channel *model.Channel, baseURL string)
 		return nil, sanitizeFetchModelsError(err, key)
 	}
 
-	body, err := getFetchModelsResponseBody(http.MethodGet, url, channel, headers)
+	body, err := getFetchModelsResponseBody(url, channel, headers, preview)
 	if err != nil {
 		return nil, sanitizeFetchModelsError(err, key)
 	}

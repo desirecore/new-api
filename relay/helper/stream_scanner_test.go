@@ -711,6 +711,30 @@ func TestStreamWriteBudget(t *testing.T) {
 	}
 }
 
+func TestStreamKeepAlivePreservesWireBytes(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	stop := StartStreamKeepAlive(c, time.Hour)
+	defer stop()
+
+	first := "data: {\"text\":\"A < B & C\"}\n\n"
+	n, err := c.Writer.Write([]byte(first))
+	require.NoError(t, err)
+	assert.Equal(t, len(first), n)
+	c.Writer.Flush()
+	assert.True(t, recorder.Flushed)
+	assert.Equal(t, first, recorder.Body.String())
+	assert.Equal(t, "text/event-stream", recorder.Result().Header.Get("Content-Type"))
+	assert.Equal(t, "nosniff", recorder.Result().Header.Get("X-Content-Type-Options"))
+
+	last := "data: [DONE]\n\n"
+	n, err = c.Writer.WriteString(last)
+	require.NoError(t, err)
+	assert.Equal(t, len(last), n)
+	assert.Equal(t, first+last, recorder.Body.String())
+}
+
 func TestSetEventStreamHeadersBoundsStreamWritesByBudget(t *testing.T) {
 	recorder := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
 	c, _ := gin.CreateTestContext(recorder)
