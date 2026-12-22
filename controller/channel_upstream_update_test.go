@@ -212,6 +212,22 @@ func allowModelPreviewServer(t *testing.T, server *httptest.Server) {
 	service.InitHttpClient()
 }
 
+func TestModelListRequestUsesConfiguredOrigin(t *testing.T) {
+	const origin = "https://catalog.example/v2"
+	const route = origin + "/some%2Fmodel?scope=models%2Fread"
+	req, err := modelListRequest(origin, route, false)
+	require.NoError(t, err)
+	require.Equal(t, route, req.URL.String())
+	require.Equal(t, http.MethodGet, req.Method)
+	for _, other := range []string{
+		"https://another.example/v2", "http://catalog.example/v2", "https://catalog.example:8443/v2",
+	} {
+		req, err := modelListRequest(origin, other, false)
+		require.Error(t, err)
+		require.Nil(t, req)
+	}
+}
+
 func TestFetchModelsPreviewUsesFetchPolicyForAbsoluteRoute(t *testing.T) {
 	settings := system_setting.GetFetchSetting()
 	original := *settings

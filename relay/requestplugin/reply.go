@@ -828,7 +828,9 @@ func (w *replyWriter) WriteHeaderNow() {
 		w.decide()
 	}
 	if w.mode != replyWhole {
-		relaycommon.PrepareRelayResponse(w.ResponseWriter)
+		if relaycommon.PrepareRelayResponse(w.ResponseWriter) != nil {
+			return
+		}
 		w.ResponseWriter.WriteHeaderNow()
 	}
 }
@@ -867,7 +869,9 @@ func (w *replyWriter) Flush() {
 	if w.mode == replyUndecided || w.mode == replyWhole || w.stopped {
 		return
 	}
-	relaycommon.PrepareRelayResponse(w.ResponseWriter)
+	if relaycommon.PrepareRelayResponse(w.ResponseWriter) != nil {
+		return
+	}
 	w.ResponseWriter.Flush()
 }
 

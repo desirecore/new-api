@@ -335,8 +335,8 @@ func sanitizeAdvancedCustomRequestError(err error, key string, requestURL string
 	return errors.New(message)
 }
 
-func getFetchModelsResponseBody(requestURL string, channel *model.Channel, headers http.Header, preview bool) ([]byte, error) {
-	response, err := sendFetchModelsRequest(requestURL, channel, headers, preview)
+func getFetchModelsResponseBody(origin, requestURL string, channel *model.Channel, headers http.Header, preview bool) ([]byte, error) {
+	response, err := sendFetchModelsRequest(origin, requestURL, channel, headers, preview)
 	if err != nil {
 		return nil, err
 	}
@@ -351,20 +351,37 @@ func readFetchModelsResponse(response *http.Response) ([]byte, error) {
 	return io.ReadAll(response.Body)
 }
 
-// sendFetchModelsRequest sends a model list request through the channel's
-// proxy and TLS setting. The caller closes the response body.
-func sendFetchModelsRequest(requestURL string, channel *model.Channel, headers http.Header, preview bool) (*http.Response, error) {
-	request, err := http.NewRequest(http.MethodGet, requestURL, nil)
-	if err != nil || request.URL.Hostname() == "" || request.URL.User != nil ||
-		(request.URL.Scheme != "http" && request.URL.Scheme != "https") {
-		return nil, errors.New("invalid model list URL")
+// modelListRequest permits only the origin declared for the chosen channel
+// route. A generated path or query (including route authentication) must
+// never select another destination. Preview URLs also need fetch approval.
+func modelListRequest(origin, requestURL string, preview bool) (*http.Request, error) {
+	base, err := url.Parse(origin)
+	if err != nil || base.Hostname() == "" || base.User != nil ||
+		(base.Scheme != "http" && base.Scheme != "https") {
+		return nil, errors.New("invalid model list origin")
 	}
-	// Validate the final URL, including an absolute advanced-custom route.
-	// Saved, operator-managed channels can legitimately use private networks.
+	target, err := url.Parse(requestURL)
+	if err != nil || target.User != nil || target.Scheme != base.Scheme || target.Host != base.Host {
+		return nil, errors.New("model list URL must match the configured origin")
+	}
 	if preview {
-		if err := service.ValidateSSRFProtectedFetchURL(request.URL.String()); err != nil {
+		if err := service.ValidateSSRFProtectedFetchURL(target.String()); err != nil {
 			return nil, errors.New("model list URL blocked by fetch policy")
 		}
+	}
+	// Construct the request using only the approved authority. Preserve
+	// escaped paths and the exact query produced by the route adaptor.
+	endpoint := url.URL{Scheme: base.Scheme, Host: base.Host, Path: target.Path,
+		RawPath: target.RawPath, RawQuery: target.RawQuery, ForceQuery: target.ForceQuery}
+	return http.NewRequest(http.MethodGet, endpoint.String(), nil)
+}
+
+// sendFetchModelsRequest sends a model list request through the channel's
+// proxy and TLS setting. The caller closes the response body.
+func sendFetchModelsRequest(origin, requestURL string, channel *model.Channel, headers http.Header, preview bool) (*http.Response, error) {
+	request, err := modelListRequest(origin, requestURL, preview)
+	if err != nil {
+		return nil, err
 	}
 	for name, values := range headers {
 		for _, value := range values {
@@ -462,7 +479,8 @@ func fetchChannelModelIDs(channel *model.Channel, preview bool) ([]string, error
 		url = fmt.Sprintf("%s/compatible-mode/v1/models", baseURL)
 	case constant.ChannelTypeZhipu_v4:
 		if plan, ok := constant.ChannelSpecialBases[baseURL]; ok && plan.OpenAIBaseURL != "" {
-			url = fmt.Sprintf("%s/models", plan.OpenAIBaseURL)
+			baseURL = plan.OpenAIBaseURL
+			url = fmt.Sprintf("%s/models", baseURL)
 		} else {
 			url = fmt.Sprintf("%s/api/paas/v4/models", baseURL)
 		}
@@ -471,13 +489,15 @@ func fetchChannelModelIDs(channel *model.Channel, preview bool) ([]string, error
 		// {base}/api/v3/...，见 relay/channel/volcengine 的 GetRequestURL），
 		// 不存在 /v1/models 端点。原拼接会导致「获取模型列表」固定 404 失败。
 		if plan, ok := constant.ChannelSpecialBases[baseURL]; ok && plan.OpenAIBaseURL != "" {
-			url = fmt.Sprintf("%s/v1/models", plan.OpenAIBaseURL)
+			baseURL = plan.OpenAIBaseURL
+			url = fmt.Sprintf("%s/v1/models", baseURL)
 		} else {
 			url = fmt.Sprintf("%s/api/v3/models", baseURL)
 		}
 	case constant.ChannelTypeMoonshot:
 		if plan, ok := constant.ChannelSpecialBases[baseURL]; ok && plan.OpenAIBaseURL != "" {
-			url = fmt.Sprintf("%s/models", plan.OpenAIBaseURL)
+			baseURL = plan.OpenAIBaseURL
+			url = fmt.Sprintf("%s/models", baseURL)
 		} else {
 			url = fmt.Sprintf("%s/v1/models", baseURL)
 		}
@@ -496,7 +516,7 @@ func fetchChannelModelIDs(channel *model.Channel, preview bool) ([]string, error
 		return nil, sanitizeFetchModelsError(err, key)
 	}
 
-	body, err := getFetchModelsResponseBody(url, channel, headers, preview)
+	body, err := getFetchModelsResponseBody(baseURL, url, channel, headers, preview)
 	if err != nil {
 		return nil, sanitizeAdvancedCustomRequestError(err, key, url)
 	}
@@ -542,7 +562,13 @@ func fetchAdvancedCustomUpstreamModelIDs(channel *model.Channel, baseURL string,
 		return nil, sanitizeFetchModelsError(err, key)
 	}
 
-	body, err := getFetchModelsResponseBody(url, channel, headers, preview)
+	// A configured absolute route declares its own origin, independently
+	// of the channel base and before auth or template expansion.
+	route, _ := info.ChannelOtherSettings.AdvancedCustom.ModelListRoute()
+	if path := strings.TrimSpace(route.UpstreamPath); !strings.HasPrefix(path, "/") {
+		baseURL = path
+	}
+	body, err := getFetchModelsResponseBody(baseURL, url, channel, headers, preview)
 	if err != nil {
 		return nil, sanitizeFetchModelsError(err, key)
 	}

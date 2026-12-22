@@ -113,12 +113,16 @@ func (w *streamResponseWriter) WriteString(s string) (int, error) {
 }
 
 func (w *streamResponseWriter) WriteHeaderNow() {
-	relaycommon.PrepareRelayResponse(w.ResponseWriter)
+	if relaycommon.PrepareRelayResponse(w.ResponseWriter) != nil {
+		return
+	}
 	w.ResponseWriter.WriteHeaderNow()
 }
 
 func (w *streamResponseWriter) Flush() {
-	relaycommon.PrepareRelayResponse(w.ResponseWriter)
+	if relaycommon.PrepareRelayResponse(w.ResponseWriter) != nil {
+		return
+	}
 	w.ResponseWriter.Flush()
 }
 

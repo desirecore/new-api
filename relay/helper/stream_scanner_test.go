@@ -727,6 +727,7 @@ func TestStreamKeepAlivePreservesWireBytes(t *testing.T) {
 	assert.Equal(t, first, recorder.Body.String())
 	assert.Equal(t, "text/event-stream", recorder.Result().Header.Get("Content-Type"))
 	assert.Equal(t, "nosniff", recorder.Result().Header.Get("X-Content-Type-Options"))
+	assert.Equal(t, "default-src 'none'; frame-ancestors 'none'; sandbox", recorder.Result().Header.Get("Content-Security-Policy"))
 
 	last := "data: [DONE]\n\n"
 	n, err = c.Writer.WriteString(last)

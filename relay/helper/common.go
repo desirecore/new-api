@@ -204,12 +204,15 @@ func SetEventStreamHeaders(c *gin.Context) {
 	// 设置标志，表示头部已经设置过
 	c.Set("event_stream_headers_set", true)
 
-	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	c.Writer.Header().Set("X-Content-Type-Options", "nosniff")
-	c.Writer.Header().Set("Cache-Control", "no-cache")
-	c.Writer.Header().Set("Connection", "keep-alive")
-	c.Writer.Header().Set("Transfer-Encoding", "chunked")
-	c.Writer.Header().Set("X-Accel-Buffering", "no")
+	if !c.Writer.Written() {
+		c.Writer.Header().Set("Content-Type", "text/event-stream")
+		c.Writer.Header().Set("Cache-Control", "no-cache")
+		c.Writer.Header().Set("Connection", "keep-alive")
+		c.Writer.Header().Set("Transfer-Encoding", "chunked")
+		c.Writer.Header().Set("X-Accel-Buffering", "no")
+		// Establish the policy before a keepalive can commit the headers.
+		_ = relaycommon.PrepareRelayResponse(c.Writer)
+	}
 	c.Writer = &streamResponseWriter{ResponseWriter: c.Writer}
 }
 

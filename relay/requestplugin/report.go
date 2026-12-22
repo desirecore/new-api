@@ -96,12 +96,16 @@ func (w *responseCapture) WriteString(text string) (int, error) {
 }
 
 func (w *responseCapture) WriteHeaderNow() {
-	relaycommon.PrepareRelayResponse(w.ResponseWriter)
+	if relaycommon.PrepareRelayResponse(w.ResponseWriter) != nil {
+		return
+	}
 	w.ResponseWriter.WriteHeaderNow()
 }
 
 func (w *responseCapture) Flush() {
-	relaycommon.PrepareRelayResponse(w.ResponseWriter)
+	if relaycommon.PrepareRelayResponse(w.ResponseWriter) != nil {
+		return
+	}
 	w.ResponseWriter.Flush()
 }
 

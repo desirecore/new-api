@@ -1,29 +1,52 @@
 package common
 
 import (
+	"errors"
 	"mime"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 )
 
-// PrepareRelayResponse keeps the wire format of API data while preventing
-// browsers from interpreting untyped or document responses as a web page.
-// Gin can commit the headers on Flush or WriteHeaderNow before the first byte.
-func PrepareRelayResponse(w gin.ResponseWriter) {
-	if w.Written() {
-		return
-	}
+const relayContentPolicy = "default-src 'none'; frame-ancestors 'none'; sandbox"
+
+var errCommittedRelayHeaders = errors.New("cannot relay data after an untyped or document response was committed")
+
+// PrepareRelayResponse isolates API data from browser document contexts.
+// Gin defers WriteHeader until WriteHeaderNow, Flush or the first body write.
+// Once committed, changing the header map cannot protect bytes on the wire.
+func PrepareRelayResponse(w gin.ResponseWriter) error {
 	h := w.Header()
-	if h.Get("X-Content-Type-Options") != "nosniff" {
+	contentTypes := h.Values("Content-Type")
+	dataType := len(contentTypes) == 1 && relayDataType(contentTypes[0])
+	if w.Written() {
+		// A previous writer may already have sent a typed SSE or JSON
+		// response. Keep sending it even if that writer used a different CSP.
+		if !dataType {
+			return errCommittedRelayHeaders
+		}
+		return nil
+	}
+
+	if policies := h.Values("Content-Security-Policy"); len(policies) != 1 || policies[0] != relayContentPolicy {
+		h.Set("Content-Security-Policy", relayContentPolicy)
+	}
+	if options := h.Values("X-Content-Type-Options"); len(options) != 1 || options[0] != "nosniff" {
 		h.Set("X-Content-Type-Options", "nosniff")
 	}
-	if types := h.Values("Content-Type"); len(types) != 1 || !relayDataType(types[0]) {
+	if !dataType {
 		h.Set("Content-Type", "application/octet-stream")
+		h.Set("Content-Disposition", "attachment")
 	}
+	return nil
 }
 
 func relayDataType(value string) bool {
+	// The usual stream and audio chunk types need no parameter parsing.
+	switch value {
+	case "text/event-stream", "text/event-stream; charset=utf-8", "application/json", "application/json; charset=utf-8", "audio/mpeg", "application/octet-stream":
+		return true
+	}
 	mediaType, _, err := mime.ParseMediaType(value)
 	if err != nil {
 		return false
@@ -42,12 +65,16 @@ func relayDataType(value string) bool {
 // WriteRelayBytes preserves the exact payload, byte count and write error.
 // HTML escaping would corrupt binary audio, JSON strings and SSE framing.
 func WriteRelayBytes(w gin.ResponseWriter, data []byte) (int, error) {
-	PrepareRelayResponse(w)
+	if err := PrepareRelayResponse(w); err != nil {
+		return 0, err
+	}
 	return w.Write(data)
 }
 
 // WriteRelayString uses Gin's string path without copying each stream chunk.
 func WriteRelayString(w gin.ResponseWriter, data string) (int, error) {
-	PrepareRelayResponse(w)
+	if err := PrepareRelayResponse(w); err != nil {
+		return 0, err
+	}
 	return w.WriteString(data)
 }

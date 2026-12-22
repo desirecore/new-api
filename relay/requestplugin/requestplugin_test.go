@@ -926,28 +926,84 @@ func TestCaptureCommitsDataHeadersBeforeBody(t *testing.T) {
 		{"untyped", "", "application/octet-stream"},
 		{"document", "text/html", "application/octet-stream"},
 	} {
+		for _, commit := range []string{"body", "flush", "header"} {
+			t.Run(test.name+"/"+commit, func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				capture := &responseCapture{ResponseWriter: c.Writer}
+				if test.contentType != "" {
+					capture.Header().Set("Content-Type", test.contentType)
+				}
+				capture.Header().Set("Content-Security-Policy", "default-src 'self'")
+				capture.WriteHeader(http.StatusAccepted)
+				switch commit {
+				case "flush":
+					capture.Flush()
+					assert.True(t, recorder.Flushed)
+				case "header":
+					capture.WriteHeaderNow()
+					assert.True(t, capture.Written())
+				}
+				text := "A < B & C"
+				n, err := capture.WriteString(text)
+				require.NoError(t, err)
+				assert.Equal(t, len(text), n)
+				n, err = capture.Write([]byte("\n"))
+				require.NoError(t, err)
+				assert.Equal(t, 1, n)
+				assert.Equal(t, text+"\n", recorder.Body.String())
+				assert.Equal(t, recorder.Body.Bytes(), capture.kept)
+				assert.Equal(t, int64(recorder.Body.Len()), capture.written)
+				header := recorder.Result().Header
+				assert.Equal(t, http.StatusAccepted, recorder.Code)
+				assert.Equal(t, test.want, header.Get("Content-Type"))
+				assert.Equal(t, "nosniff", header.Get("X-Content-Type-Options"))
+				assert.Equal(t, "default-src 'none'; frame-ancestors 'none'; sandbox", header.Get("Content-Security-Policy"))
+				if test.want == "application/octet-stream" {
+					assert.Equal(t, "attachment", header.Get("Content-Disposition"))
+				} else {
+					assert.Empty(t, header.Get("Content-Disposition"))
+				}
+			})
+		}
+	}
+}
+
+func TestCaptureAfterAnotherWriterCommitted(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		contentType string
+		body        string
+		allowed     bool
+	}{
+		{"stream", "text/event-stream", "data: [DONE]\n\n", true},
+		{"json", "application/json; charset=utf-8", "{\"text\":\"A & B\"}", true},
+		{"untyped", "", "A & B", false},
+		{"document", "text/html", "A & B", false},
+	} {
 		t.Run(test.name, func(t *testing.T) {
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
-			capture := &responseCapture{ResponseWriter: c.Writer}
 			if test.contentType != "" {
-				capture.Header().Set("Content-Type", test.contentType)
+				c.Writer.Header().Set("Content-Type", test.contentType)
 			}
-			capture.WriteHeader(http.StatusAccepted)
-			capture.Flush()
-			assert.True(t, recorder.Flushed)
-			assert.Equal(t, http.StatusAccepted, recorder.Code)
-			assert.Equal(t, test.want, recorder.Result().Header.Get("Content-Type"))
-			assert.Equal(t, "nosniff", recorder.Result().Header.Get("X-Content-Type-Options"))
-			text := "A < B & C"
-			n, err := capture.WriteString(text)
-			require.NoError(t, err)
-			assert.Equal(t, len(text), n)
-			n, err = capture.Write([]byte("\n"))
-			require.NoError(t, err)
-			assert.Equal(t, 1, n)
-			assert.Equal(t, text+"\n", recorder.Body.String())
-			assert.Equal(t, recorder.Body.Bytes(), capture.kept)
+			c.Writer.WriteHeaderNow()
+			capture := &responseCapture{ResponseWriter: c.Writer}
+			n, err := capture.Write([]byte(test.body))
+			if test.allowed {
+				require.NoError(t, err)
+				assert.Equal(t, len(test.body), n)
+				assert.Equal(t, test.body, recorder.Body.String())
+			} else {
+				require.Error(t, err)
+				assert.Zero(t, n)
+				assert.Empty(t, recorder.Body.Bytes())
+				n, err = capture.WriteString(test.body)
+				require.Error(t, err)
+				assert.Zero(t, n)
+			}
+			assert.Equal(t, test.contentType, recorder.Result().Header.Get("Content-Type"))
+			assert.Equal(t, recorder.Body.String(), string(capture.kept))
 			assert.Equal(t, int64(recorder.Body.Len()), capture.written)
 		})
 	}
