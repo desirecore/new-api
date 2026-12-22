@@ -1,7 +1,7 @@
 package model
 
 import (
-	"encoding/hex"
+	"bytes"
 	"errors"
 	"fmt"
 	"maps"
@@ -83,7 +83,8 @@ func IsModelPricingOption(key string) bool {
 // for model rates and billing expressions. Keep the existing JSON encoding.
 func ModelPricingVersion(values PricingValues) string {
 	encoded, _ := common.Marshal(values)
-	return hex.EncodeToString(common.Sha256Raw(encoded))
+	version, _ := common.ContentVersion(bytes.NewReader(encoded))
+	return version
 }
 
 func defaultPricingMaps() map[string]map[string]any {

@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/mail"
 	"net/textproto"
 	"strings"
 	"sync"
@@ -303,7 +304,16 @@ func (mailbox *securityMailbox) receive(connection net.Conn) {
 			if client.PrintfLine("354 Send message") != nil {
 				return
 			}
-			message, err := io.ReadAll(client.DotReader())
+			// Assertions inspect the delivered HTML after MIME transfer decoding.
+			envelope, err := mail.ReadMessage(client.DotReader())
+			if err != nil {
+				return
+			}
+			body := envelope.Body
+			if strings.EqualFold(envelope.Header.Get("Content-Transfer-Encoding"), "base64") {
+				body = base64.NewDecoder(base64.StdEncoding, body)
+			}
+			message, err := io.ReadAll(body)
 			if err != nil {
 				return
 			}

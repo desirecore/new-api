@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/url"
 	"strings"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -14,24 +13,16 @@ import (
 // route. A generated path or query (including route authentication) must
 // never select another destination. Preview URLs also need fetch approval.
 func modelListRequest(ctx context.Context, origin, requestURL string, preview bool) (*http.Request, error) {
-	base, err := serviceEndpoint(origin)
+	request, err := NewServiceRequest(ctx, http.MethodGet, origin, requestURL, nil)
 	if err != nil {
-		return nil, errors.New("invalid model list origin")
-	}
-	target, err := url.Parse(requestURL)
-	if err != nil || target.User != nil || target.Scheme != base.Scheme || target.Host != base.Host {
-		return nil, errors.New("model list URL must match the configured origin")
+		return nil, err
 	}
 	if preview {
-		if err := ValidateSSRFProtectedFetchURL(target.String()); err != nil {
+		if err := ValidateSSRFProtectedFetchURL(request.URL.String()); err != nil {
 			return nil, errors.New("model list URL blocked by fetch policy")
 		}
 	}
-	// Construct the request using only the approved authority. Preserve
-	// escaped paths and the exact query produced by the route adaptor.
-	endpoint := url.URL{Scheme: base.Scheme, Host: base.Host, Path: target.Path,
-		RawPath: target.RawPath, RawQuery: target.RawQuery, ForceQuery: target.ForceQuery}
-	return http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	return request, nil
 }
 
 // SendModelListRequest sends a model list request through the channel's

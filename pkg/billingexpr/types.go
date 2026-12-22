@@ -1,7 +1,7 @@
 package billingexpr
 
 import (
-	"encoding/hex"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 )
@@ -105,5 +105,6 @@ type TieredResult struct {
 
 // ExprHashString returns the SHA-256 hex digest of an expression string.
 func ExprHashString(expr string) string {
-	return hex.EncodeToString(common.Sha256Raw([]byte(expr)))
+	version, _ := common.ContentVersion(strings.NewReader(expr))
+	return version
 }

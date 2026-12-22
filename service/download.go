@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -40,7 +41,8 @@ func DoWorkerRequest(req *WorkerRequest) (*http.Response, error) {
 		return nil, fmt.Errorf("request reject: %w", err)
 	}
 
-	worker, err := serviceEndpoint(system_setting.WorkerUrl)
+	origin := system_setting.WorkerUrl
+	worker, err := serviceEndpoint(origin)
 	if err != nil {
 		return nil, fmt.Errorf("invalid worker URL: %w", err)
 	}
@@ -57,7 +59,7 @@ func DoWorkerRequest(req *WorkerRequest) (*http.Response, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal worker payload: %w", err)
 	}
-	post, err := http.NewRequest(http.MethodPost, worker.String(), bytes.NewReader(workerPayload))
+	post, err := NewServiceRequest(context.Background(), http.MethodPost, origin, worker.String(), bytes.NewReader(workerPayload))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create worker request")
 	}

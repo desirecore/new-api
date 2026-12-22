@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
@@ -29,18 +30,19 @@ func getWeChatIdByCode(code string) (string, error) {
 		return "", common.NewMessage("Invalid parameters")
 	}
 	// Only the operator-configured server determines the request destination.
-	base, err := url.Parse(strings.TrimSpace(common.WeChatServerAddress))
-	if err != nil || base.Hostname() == "" || base.User != nil ||
-		(base.Scheme != "http" && base.Scheme != "https") {
-		return "", errors.New("invalid WeChat server address")
-	}
-	req, err := http.NewRequest(http.MethodGet, base.JoinPath("api/wechat/user").String(), nil)
+	origin := strings.TrimSpace(common.WeChatServerAddress)
+	base, err := url.Parse(origin)
 	if err != nil {
 		return "", errors.New("invalid WeChat server address")
 	}
-	query := req.URL.Query()
+	target := base.JoinPath("api/wechat/user")
+	query := target.Query()
 	query.Set("code", code)
-	req.URL.RawQuery = query.Encode()
+	target.RawQuery = query.Encode()
+	req, err := service.NewServiceRequest(context.Background(), http.MethodGet, origin, target.String(), nil)
+	if err != nil {
+		return "", errors.New("invalid WeChat server address")
+	}
 	req.Header.Set("Authorization", common.WeChatServerToken)
 	client := http.Client{
 		Timeout:       5 * time.Second,

@@ -1,6 +1,7 @@
 package common
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
@@ -18,17 +19,29 @@ var digestSeed = func() (s [sha256.Size]byte) {
 	return sha256.Sum256([]byte(modulePath()))
 }()
 
-// ETagFor returns a weak ETag derived from the namespace and content.
-func ETagFor(namespace, content string) string {
-	// The tag covers public page content. Feed the existing wire format in
-	// order without allocating a second combined copy of both strings.
+// ContentVersion returns a byte-stable identifier for public response
+// data, model rates and billing expressions. These references are shared
+// across replicas and persisted in usage snapshots. Callers provide the
+// serialized public representation, never a credential or a password.
+func ContentVersion(parts ...io.Reader) (string, error) {
 	h := sha256.New()
-	h.Write(digestSeed[:])
-	h.Write([]byte{0})
-	io.WriteString(h, namespace)
-	h.Write([]byte{0})
-	io.WriteString(h, content)
-	return `W/"` + hex.EncodeToString(h.Sum(nil)) + `"`
+	// Let each in-memory reader write directly without allocating an
+	// intermediate concatenation or an io.MultiReader transfer buffer.
+	for _, part := range parts {
+		if _, err := io.Copy(h, part); err != nil {
+			return "", err
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ETagFor returns a weak ETag derived from the namespace and public content.
+func ETagFor(namespace, content string) string {
+	// The delimiters and seed are part of the deployed cache format.
+	// In-memory string and byte readers cannot produce a read error.
+	digest, _ := ContentVersion(bytes.NewReader(digestSeed[:]), strings.NewReader("\x00"),
+		strings.NewReader(namespace), strings.NewReader("\x00"), strings.NewReader(content))
+	return `W/"` + digest + `"`
 }
 
 // ETagMatches reports whether an If-None-Match header matches etag under weak
