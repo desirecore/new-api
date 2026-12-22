@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"fmt"
+	"html"
 	"net/http"
 	"net/url"
 	"strings"
@@ -123,81 +124,74 @@ func NotifyUser(userId int, userEmail string, userSetting dto.UserSetting, data 
 }
 
 func sendEmailNotify(userEmail string, data dto.Notify) error {
-	// make email content
+	return common.SendEmail(data.Title, userEmail, emailNotifyContent(data))
+}
+
+func emailNotifyContent(data dto.Notify) string {
+	// Only quotaNotifyContent renders a localized HTML mail template.
+	// Channel names, model names and upstream messages are plain text.
+	if data.Type == dto.NotifyTypeQuotaExceed {
+		return data.Content
+	}
 	content := data.Content
-	// 处理占位符
 	for _, value := range data.Values {
 		content = strings.Replace(content, dto.ContentValueParam, fmt.Sprintf("%v", value), 1)
 	}
-	return common.SendEmail(data.Title, userEmail, content)
+	return html.EscapeString(content)
 }
 
 func sendBarkNotify(barkURL string, data dto.Notify) error {
-	// 处理占位符
+	recipient, err := serviceEndpoint(barkURL)
+	if err != nil {
+		return fmt.Errorf("invalid bark URL: %w", err)
+	}
 	content := data.Content
 	for _, value := range data.Values {
 		content = strings.Replace(content, dto.ContentValueParam, fmt.Sprintf("%v", value), 1)
 	}
 
-	// 替换模板变量
-	finalURL := strings.ReplaceAll(barkURL, "{{title}}", url.QueryEscape(data.Title))
-	finalURL = strings.ReplaceAll(finalURL, "{{content}}", url.QueryEscape(content))
-
-	// 发送GET请求到Bark
-	var req *http.Request
-	var resp *http.Response
-	var err error
-
-	if system_setting.EnableWorker() {
-		// 使用worker发送请求
-		workerReq := &WorkerRequest{
-			URL:    finalURL,
-			Key:    system_setting.WorkerValidKey,
-			Method: http.MethodGet,
-			Headers: map[string]string{
-				"User-Agent": "OneAPI-Bark-Notify/1.0",
-			},
-		}
-
-		resp, err = DoWorkerRequest(workerReq)
+	// Keep the configured scheme and authority. Only the escaped path and
+	// query may receive notification values, including on the Worker path.
+	render := strings.NewReplacer("{{title}}", url.QueryEscape(data.Title), "{{content}}", url.QueryEscape(content))
+	if recipient.RawPath != "" {
+		recipient.RawPath = render.Replace(recipient.RawPath)
+		recipient.Path, err = url.PathUnescape(recipient.RawPath)
 		if err != nil {
-			return fmt.Errorf("failed to send bark request through worker: %v", err)
-		}
-		defer resp.Body.Close()
-
-		// 检查响应状态
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return fmt.Errorf("bark request failed with status code: %d", resp.StatusCode)
-		}
-	} else {
-		// SSRF防护：验证Bark URL（非Worker模式）
-		if err := ValidateSSRFProtectedFetchURL(finalURL); err != nil {
-			return fmt.Errorf("request reject: %v", err)
-		}
-
-		// 直接发送请求
-		req, err = http.NewRequest(http.MethodGet, finalURL, nil)
-		if err != nil {
-			return fmt.Errorf("failed to create bark request: %v", err)
-		}
-
-		// 设置User-Agent
-		req.Header.Set("User-Agent", "OneAPI-Bark-Notify/1.0")
-
-		// 发送请求
-		client := GetSSRFProtectedHTTPClient()
-		resp, err = client.Do(req)
-		if err != nil {
-			return fmt.Errorf("failed to send bark request: %v", err)
-		}
-		defer resp.Body.Close()
-
-		// 检查响应状态
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return fmt.Errorf("bark request failed with status code: %d", resp.StatusCode)
+			return fmt.Errorf("invalid bark notification path")
 		}
 	}
+	recipient.RawQuery = render.Replace(recipient.RawQuery)
 
+	const userAgent = "OneAPI-Bark-Notify/1.0"
+	var resp *http.Response
+	if system_setting.EnableWorker() {
+		resp, err = DoWorkerRequest(&WorkerRequest{
+			URL:     recipient.String(),
+			Key:     system_setting.WorkerValidKey,
+			Method:  http.MethodGet,
+			Headers: map[string]string{"User-Agent": userAgent},
+		})
+		if err != nil {
+			return fmt.Errorf("failed to send bark request through worker: %w", err)
+		}
+	} else {
+		if err := ValidateSSRFProtectedFetchURL(recipient.String()); err != nil {
+			return fmt.Errorf("request reject: %w", err)
+		}
+		req, err := http.NewRequest(http.MethodGet, recipient.String(), nil)
+		if err != nil {
+			return fmt.Errorf("failed to create bark request")
+		}
+		req.Header.Set("User-Agent", userAgent)
+		resp, err = endpointClient(GetSSRFProtectedHTTPClient(), recipient).Do(req)
+		if err != nil {
+			return fmt.Errorf("failed to send bark request: %w", err)
+		}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("bark request failed with status code: %d", resp.StatusCode)
+	}
 	return nil
 }
 

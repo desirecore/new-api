@@ -1,8 +1,7 @@
 package billingexpr
 
 import (
-	"crypto/sha256"
-	"fmt"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 )
@@ -24,8 +23,9 @@ type TokenParams struct {
 	C     float64 // completion tokens (text) — auto-excludes sub-categories priced separately
 	Len   float64 // total input context length for tier conditions (non-Claude: raw prompt_tokens; Claude: text + cache read + cache creation)
 	CR    float64 // cache read (hit) tokens
-	CC    float64 // cache creation tokens (5-min TTL for Claude, generic for others)
+	CC    float64 // cache creation tokens (5-min TTL for Claude, 30-min TTL for OpenAI, generic for others)
 	CC1h  float64 // cache creation tokens — 1-hour TTL (Claude only)
+	CC12h float64 // cache creation tokens — 12-hour TTL (OpenAI only)
 	Img   float64 // image input tokens
 	ImgCR float64 // image cache read tokens, separated only when explicitly priced
 	ImgO  float64 // image output tokens
@@ -105,6 +105,6 @@ type TieredResult struct {
 
 // ExprHashString returns the SHA-256 hex digest of an expression string.
 func ExprHashString(expr string) string {
-	h := sha256.Sum256([]byte(expr))
-	return fmt.Sprintf("%x", h)
+	version, _ := common.ContentVersion(strings.NewReader(expr))
+	return version
 }

@@ -14,13 +14,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/mail"
 	"net/textproto"
-	"regexp"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
@@ -303,7 +304,16 @@ func (mailbox *securityMailbox) receive(connection net.Conn) {
 			if client.PrintfLine("354 Send message") != nil {
 				return
 			}
-			message, err := io.ReadAll(client.DotReader())
+			// Assertions inspect the delivered HTML after MIME transfer decoding.
+			envelope, err := mail.ReadMessage(client.DotReader())
+			if err != nil {
+				return
+			}
+			body := envelope.Body
+			if strings.EqualFold(envelope.Header.Get("Content-Transfer-Encoding"), "base64") {
+				body = base64.NewDecoder(base64.StdEncoding, body)
+			}
+			message, err := io.ReadAll(body)
 			if err != nil {
 				return
 			}
@@ -645,7 +655,9 @@ func TestSecurityAccountEmailConfirmationAndAudit(t *testing.T) {
 			require.NoError(t, err)
 			assert.Contains(t, string(encoded), "user.binding_bind")
 			assert.NotContains(t, string(encoded), flow.FlowToken)
-			assert.NotContains(t, string(encoded), newCode)
+			// Audit event and request IDs are long runs of time digits that can
+			// contain the six-digit code by chance; only the whole code is a leak.
+			assert.NotRegexp(t, `(^|\D)`+newCode+`(\D|$)`, string(encoded))
 		})
 	}
 }

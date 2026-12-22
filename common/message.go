@@ -32,7 +32,7 @@ func (m *Message) Error() string {
 		return m.Key
 	}
 	// One pass over the key, so a value that contains "{{name}}" stays as is.
-	pairs := make([]string, 0, len(m.Params)*2)
+	pairs := make([]string, 0, 4)
 	for name, value := range m.Params {
 		pairs = append(pairs, "{{"+name+"}}", fmt.Sprint(value))
 	}

@@ -4,19 +4,22 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
+	"html"
+	"io"
+	"mime"
+	"net/mail"
 	"net/smtp"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
+
+	xhtml "golang.org/x/net/html"
 )
 
-func generateMessageID() (string, error) {
-	split := strings.Split(SMTPFrom, "@")
-	if len(split) < 2 {
-		return "", fmt.Errorf("invalid SMTP account")
-	}
-	domain := strings.Split(SMTPFrom, "@")[1]
-	return fmt.Sprintf("<%d.%s@%s>", time.Now().UnixNano(), GetRandomString(12), domain), nil
+func generateMessageID(sender *mail.Address) string {
+	domain := sender.Address[strings.LastIndexByte(sender.Address, '@')+1:]
+	return fmt.Sprintf("<%d.%s@%s>", time.Now().UnixNano(), GetRandomString(12), domain)
 }
 
 func shouldUseSMTPLoginAuth() bool {
@@ -75,29 +78,124 @@ func newSMTPClient(addr string) (*smtp.Client, error) {
 	return client, nil
 }
 
-func SendEmail(subject string, receiver string, content string) error {
-	if SMTPFrom == "" { // for compatibility
-		SMTPFrom = SMTPAccount
+// System notices use simple formatting and links. Rebuild those tokens rather
+// than forwarding arbitrary markup. Keep unfamiliar input readable as text.
+func systemEmailHTML(content string) string {
+	if !strings.Contains(content, "<") {
+		return content
 	}
-	id, err2 := generateMessageID()
-	if err2 != nil {
-		return err2
+	tokens := xhtml.NewTokenizer(strings.NewReader(content))
+	var body strings.Builder
+	for {
+		switch tokens.Next() {
+		case xhtml.ErrorToken:
+			if tokens.Err() != io.EOF || len(tokens.Raw()) != 0 {
+				return html.EscapeString(content)
+			}
+			return body.String()
+		case xhtml.TextToken:
+			body.WriteString(html.EscapeString(string(tokens.Text())))
+		case xhtml.StartTagToken, xhtml.EndTagToken, xhtml.SelfClosingTagToken:
+			tag := tokens.Token()
+			switch tag.Data {
+			case "p", "strong", "br", "b", "i", "em", "span", "div", "ul", "ol", "li", "pre", "code", "blockquote":
+				tag.Attr = nil
+			case "a":
+				if tag.Type == xhtml.EndTagToken {
+					tag.Attr = nil
+				} else if len(tag.Attr) != 1 || tag.Attr[0].Key != "href" || !systemEmailLink(tag.Attr[0].Val) {
+					return html.EscapeString(content)
+				}
+			default:
+				return html.EscapeString(content)
+			}
+			body.WriteString(tag.String())
+		default:
+			return html.EscapeString(content)
+		}
+	}
+}
+
+func systemEmailLink(link string) bool {
+	u, err := url.Parse(link)
+	if err != nil || strings.Contains(link, "\\") || u.User != nil {
+		return false
+	}
+	if u.Scheme == "" {
+		return strings.HasPrefix(link, "/") && !strings.HasPrefix(link, "//")
+	}
+	return (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != ""
+}
+
+func writeSMTPMessage(w io.Writer, sender *mail.Address, recipients []string, subject, content string) error {
+	_, err := fmt.Fprintf(w, "To: %s\r\nFrom: %s\r\nSubject: %s\r\nDate: %s\r\nMessage-ID: %s\r\n"+
+		"MIME-Version: 1.0\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n",
+		strings.Join(recipients, ",\r\n "), sender.String(), mime.BEncoding.Encode("UTF-8", subject),
+		time.Now().Format(time.RFC1123Z), generateMessageID(sender))
+	if err != nil {
+		return err
+	}
+	// RFC 2045 section 6.8 limits a base64 line to 76 characters.
+	encoded := base64.StdEncoding.EncodeToString([]byte(content))
+	for len(encoded) > 0 {
+		n := min(76, len(encoded))
+		if _, err := io.WriteString(w, encoded[:n]+"\r\n"); err != nil {
+			return err
+		}
+		encoded = encoded[n:]
+	}
+	return nil
+}
+
+// SendEmail delivers an HTML message. Callers escape dynamic text before
+// inserting it into the localized template shared by SMTP and Resend.
+func SendEmail(subject string, receiver string, content string) error {
+	if strings.ContainsAny(receiver, "\r\n\x00") || strings.ContainsAny(SystemName, "\r\n\x00") {
+		return NewMessage("Invalid email address")
+	}
+	if strings.ContainsAny(subject, "\r\n\x00") {
+		return NewMessage("Invalid parameters")
+	}
+	content = systemEmailHTML(content)
+	OptionMapRWMutex.RLock()
+	provider := OptionMap["EmailProvider"]
+	resendKey := OptionMap["ResendApiKey"]
+	resendFrom := OptionMap["ResendFrom"]
+	OptionMapRWMutex.RUnlock()
+	// One selector controls delivery. Never fall back to a second provider:
+	// a failed response does not prove that the first provider did not send.
+	switch provider {
+	case "resend":
+		return sendResendEmail(resendKey, resendFrom, subject, receiver, content)
+	case "", "smtp": // Preserve existing installations without a selector.
+	default:
+		return NewMessage("Email sending method must be SMTP or Resend")
 	}
 	if SMTPServer == "" && SMTPAccount == "" {
 		return NewMessage("SMTP server is not configured")
 	}
-	encodedSubject := fmt.Sprintf("=?UTF-8?B?%s?=", base64.StdEncoding.EncodeToString([]byte(subject)))
-	mail := []byte(fmt.Sprintf("To: %s\r\n"+
-		"From: %s <%s>\r\n"+
-		"Subject: %s\r\n"+
-		"Date: %s\r\n"+
-		"Message-ID: %s\r\n"+ // 添加 Message-ID 头
-		"Content-Type: text/html; charset=UTF-8\r\n\r\n%s\r\n",
-		receiver, SystemName, SMTPFrom, encodedSubject, time.Now().Format(time.RFC1123Z), id, content))
+	from := SMTPFrom
+	if from == "" { // for compatibility
+		from = SMTPAccount
+	}
+	sender, err := mail.ParseAddress(from)
+	if err != nil || strings.ContainsAny(from, "\r\n\x00") {
+		return NewMessage("Invalid email address")
+	}
+	if sender.Name == "" {
+		sender.Name = SystemName
+	}
+	var to, headers []string
+	for address := range strings.SplitSeq(receiver, ";") {
+		recipient, err := mail.ParseAddress(strings.TrimSpace(address))
+		if err != nil {
+			return NewMessage("Invalid email address")
+		}
+		to = append(to, recipient.Address)
+		headers = append(headers, recipient.String())
+	}
 	auth := getSMTPAuth()
 	addr := fmt.Sprintf("%s:%d", SMTPServer, SMTPPort)
-	to := strings.Split(receiver, ";")
-	var err error
 	client, err := newSMTPClient(addr)
 	if err != nil {
 		return err
@@ -108,7 +206,7 @@ func SendEmail(subject string, receiver string, content string) error {
 			return err
 		}
 	}
-	if err = client.Mail(SMTPFrom); err != nil {
+	if err = client.Mail(sender.Address); err != nil {
 		return err
 	}
 	for _, receiver := range to {
@@ -120,8 +218,7 @@ func SendEmail(subject string, receiver string, content string) error {
 	if err != nil {
 		return err
 	}
-	_, err = w.Write(mail)
-	if err != nil {
+	if err = writeSMTPMessage(w, sender, headers, subject, content); err != nil {
 		return err
 	}
 	err = w.Close()

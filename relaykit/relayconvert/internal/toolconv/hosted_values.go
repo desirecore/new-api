@@ -28,7 +28,7 @@ func claudeWebSearchInputFromResponses(raw json.RawMessage) (map[string]any, err
 		return nil, fmt.Errorf("Responses web-search action %q has no Claude equivalent", action.Type)
 	}
 
-	queries := make([]string, 0, len(action.Queries)+1)
+	queries := action.Queries[:0]
 	for _, query := range action.Queries {
 		query = strings.TrimSpace(query)
 		if query != "" {

@@ -7,10 +7,14 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
+	"mime"
 	"net"
+	"net/mail"
 	"net/smtp"
 	"strconv"
 	"strings"
@@ -267,6 +271,23 @@ func withSMTPSettings(t *testing.T) {
 	})
 }
 
+func readSMTPMessage(t *testing.T, message string) (*mail.Message, string) {
+	t.Helper()
+	parsed, err := mail.ReadMessage(strings.NewReader(message))
+	require.NoError(t, err)
+	require.Equal(t, "1.0", parsed.Header.Get("MIME-Version"))
+	require.Equal(t, "text/html; charset=UTF-8", parsed.Header.Get("Content-Type"))
+	require.Equal(t, "base64", parsed.Header.Get("Content-Transfer-Encoding"))
+	encoded, err := io.ReadAll(parsed.Body)
+	require.NoError(t, err)
+	for line := range strings.SplitSeq(string(encoded), "\r\n") {
+		require.LessOrEqual(t, len(line), 76)
+	}
+	body, err := base64.StdEncoding.DecodeString(string(encoded))
+	require.NoError(t, err)
+	return parsed, string(body)
+}
+
 func TestSendEmailUsesExplicitStartTLSWithInsecureCertificate(t *testing.T) {
 	server := newFakeSMTPServer(t)
 	defer server.close()
@@ -288,11 +309,78 @@ func TestSendEmailUsesExplicitStartTLSWithInsecureCertificate(t *testing.T) {
 
 	select {
 	case message := <-server.messages:
-		require.Contains(t, message, "Subject: =?UTF-8?B?")
-		require.Contains(t, message, "<p>123456</p>")
+		parsed, body := readSMTPMessage(t, message)
+		require.Equal(t, "Verification", parsed.Header.Get("Subject"))
+		require.Equal(t, "<p>123456</p>", body)
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for SMTP DATA")
 	}
+}
+
+func TestSendEmailFormatsMailboxesAndPreservesHTML(t *testing.T) {
+	server := newFakeSMTPServer(t)
+	defer server.close()
+	withSMTPSettings(t)
+	SMTPServer, SMTPPort = server.host, server.port
+	SMTPSSLEnabled, SMTPStartTLSEnabled = false, false
+	SMTPFrom, SMTPAccount, SMTPToken = "", "sender@example.com", ""
+	SystemName = "示例, A & B"
+	const body = "<p>验证码 <strong>123456</strong></p><a href=\"https://example.com/\">确认</a>"
+	require.NoError(t, SendEmail("验证", "one@example.com; 两号 <two@example.com>", body))
+	select {
+	case message := <-server.messages:
+		parsed, decoded := readSMTPMessage(t, message)
+		subject, err := new(mime.WordDecoder).DecodeHeader(parsed.Header.Get("Subject"))
+		require.NoError(t, err)
+		require.Equal(t, "验证", subject)
+		from, err := parsed.Header.AddressList("From")
+		require.NoError(t, err)
+		require.Len(t, from, 1)
+		require.Equal(t, SystemName, from[0].Name)
+		require.Equal(t, SMTPAccount, from[0].Address)
+		to, err := parsed.Header.AddressList("To")
+		require.NoError(t, err)
+		require.Len(t, to, 2)
+		require.Equal(t, "one@example.com", to[0].Address)
+		require.Equal(t, "two@example.com", to[1].Address)
+		require.Equal(t, body, decoded)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SMTP DATA")
+	}
+}
+
+func TestSendEmailRejectsMalformedMailboxHeaders(t *testing.T) {
+	withSMTPSettings(t)
+	SMTPServer, SMTPFrom = "localhost", "sender@example.com"
+	require.EqualError(t, SendEmail("two\nlines", "one@example.com", "text"), "Invalid parameters")
+	for _, address := range []string{"one@example.com; not-an-address", "one@example.com\n", "two\rexample.com"} {
+		require.EqualError(t, SendEmail("verification", address, "<p>123456</p>"), "Invalid email address")
+	}
+	SMTPFrom = "sender@example.com\r\n"
+	require.EqualError(t, SendEmail("verification", "one@example.com", "<p>123456</p>"), "Invalid email address")
+}
+
+func TestSystemEmailHTMLKeepsNotificationTemplatesAndPlainText(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{"普通文本\nsecond line", "普通文本\nsecond line"},
+		{"<p>A &amp; B<br/><strong>123456</strong></p>", "<p>A &amp; B<br/><strong>123456</strong></p>"},
+		{"<a href='/wallet'>充值</a>", "<a href=\"/wallet\">充值</a>"},
+		{"<a href='https://example.com/reset?email=a&amp;token=b'>Reset</a>", "<a href=\"https://example.com/reset?email=a&amp;token=b\">Reset</a>"},
+		{"<p class='notice'>Notice</p>", "<p>Notice</p>"},
+		{"<draft>review</draft>", "&lt;draft&gt;review&lt;/draft&gt;"},
+		{"<a href='file:///example'>Doc</a>", "&lt;a href=&#39;file:///example&#39;&gt;Doc&lt;/a&gt;"},
+	} {
+		require.Equal(t, tc.want, systemEmailHTML(tc.input))
+	}
+}
+
+func TestSMTPBodyRoundTripPreservesLineBreaksAndLongText(t *testing.T) {
+	sender := &mail.Address{Address: "sender@example.com"}
+	var wire strings.Builder
+	content := strings.Repeat("余额提醒，", 45) + "\r\n\r\n.第二行\n"
+	require.NoError(t, writeSMTPMessage(&wire, sender, []string{"one@example.com"}, "Notice", content))
+	_, body := readSMTPMessage(t, wire.String())
+	require.Equal(t, content, body)
 }
 
 func TestSendEmailExplicitStartTLSRequiresServerSupport(t *testing.T) {
@@ -343,7 +431,8 @@ func TestSendEmailDoesNotAutoUpgradeWhenStartTLSDisabled(t *testing.T) {
 
 	select {
 	case message := <-server.messages:
-		require.Contains(t, message, "<p>123456</p>")
+		_, body := readSMTPMessage(t, message)
+		require.Equal(t, "<p>123456</p>", body)
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for SMTP DATA")
 	}
@@ -446,7 +535,8 @@ func TestSendEmailSkipsAuthWhenCredentialsAreEmpty(t *testing.T) {
 
 	select {
 	case message := <-server.messages:
-		require.Contains(t, message, "<p>123456</p>")
+		_, body := readSMTPMessage(t, message)
+		require.Equal(t, "<p>123456</p>", body)
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for SMTP DATA")
 	}
@@ -479,7 +569,8 @@ func TestSendEmailSkipsAuthWhenCredentialsAreIncomplete(t *testing.T) {
 
 	select {
 	case message := <-server.messages:
-		require.Contains(t, message, "<p>123456</p>")
+		_, body := readSMTPMessage(t, message)
+		require.Equal(t, "<p>123456</p>", body)
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for SMTP DATA")
 	}

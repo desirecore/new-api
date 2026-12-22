@@ -13,6 +13,8 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -197,6 +199,75 @@ func TestFetchOrdinaryOpenAIModelsKeepsExistingEmptyDataBehavior(t *testing.T) {
 	require.Empty(t, models)
 }
 
+func allowModelPreviewServer(t *testing.T, server *httptest.Server) {
+	t.Helper()
+	target, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	settings := system_setting.GetFetchSetting()
+	original := *settings
+	t.Cleanup(func() { *settings = original })
+	settings.EnableSSRFProtection = true
+	settings.AllowPrivateIp = true
+	settings.AllowedPorts = []string{target.Port()}
+	service.InitHttpClient()
+}
+
+func TestFetchModelsPreviewUsesFetchPolicyForAbsoluteRoute(t *testing.T) {
+	settings := system_setting.GetFetchSetting()
+	original := *settings
+	t.Cleanup(func() { *settings = original })
+	settings.EnableSSRFProtection = true
+	settings.AllowedPorts = []string{"443"}
+	channel := newAdvancedCustomModelListChannel("https://provider.example", "preview-key", "https://catalog.example:8443/models", nil)
+	_, err := fetchChannelModelIDs(channel, true)
+	require.EqualError(t, err, "model list URL blocked by fetch policy")
+}
+
+func TestFetchModelsNativeCatalogs(t *testing.T) {
+	const page = "next+/&=二"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/proxy/v1beta/models":
+			assert.Equal(t, "catalog-key", r.Header.Get("x-goog-api-key"))
+			if r.URL.Query().Get("pageToken") == "" {
+				_, _ = w.Write([]byte(`{"models":[{"name":"models/first"}],"nextPageToken":"next+/&=二"}`))
+				return
+			}
+			assert.Equal(t, page, r.URL.Query().Get("pageToken"))
+			_, _ = w.Write([]byte(`{"models":[{"name":"models/second"}]}`))
+		case "/proxy/api/tags":
+			assert.Equal(t, "Bearer catalog-key", r.Header.Get("Authorization"))
+			_, _ = w.Write([]byte(`{"models":[{"name":"local"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	base := server.URL + "/proxy/"
+	for _, tt := range []struct {
+		name string
+		kind int
+		want []string
+	}{
+		{"Gemini", constant.ChannelTypeGemini, []string{"first", "second"}},
+		{"Ollama", constant.ChannelTypeOllama, []string{"local"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			allowModelPreviewServer(t, server)
+			channel := &model.Channel{Type: tt.kind, BaseURL: &base, Key: "catalog-key"}
+			models, err := fetchChannelModelIDs(channel, true)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, models)
+			system_setting.GetFetchSetting().AllowedPorts = []string{"443"}
+			_, err = fetchChannelModelIDs(channel, true)
+			require.ErrorContains(t, err, "blocked by fetch policy")
+			models, err = fetchChannelUpstreamModelIDs(channel)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, models)
+		})
+	}
+}
+
 func TestFetchModelsAdvancedCustomCreatePreview(t *testing.T) {
 	receivedAuthorization := make(chan string, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -204,6 +275,7 @@ func TestFetchModelsAdvancedCustomCreatePreview(t *testing.T) {
 		_, _ = w.Write([]byte(`{"data":[{"id":"preview-model"}]}`))
 	}))
 	defer server.Close()
+	allowModelPreviewServer(t, server)
 
 	config := dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{
 		IncomingPath: dto.AdvancedCustomModelListPath,
@@ -250,6 +322,7 @@ func TestFetchModelsAdvancedCustomEditPreviewUsesSavedKeyAndExplicitClears(t *te
 		_, _ = w.Write([]byte(`{"data":[{"id":"edited-preview-model"}]}`))
 	}))
 	defer server.Close()
+	allowModelPreviewServer(t, server)
 
 	savedChannel := newAdvancedCustomModelListChannel("http://127.0.0.1:1", "disabled-saved-key\nenabled-saved-key", "/saved/models", nil)
 	savedChannel.Name = "saved advanced channel"
@@ -376,6 +449,7 @@ func TestFetchModelsUsesSharedChannelFetchBehavior(t *testing.T) {
 		_, _ = w.Write([]byte(`{"data":[{"id":" claude-sonnet "},{"id":"claude-sonnet"}]}`))
 	}))
 	t.Cleanup(server.Close)
+	allowModelPreviewServer(t, server)
 
 	body, err := common.Marshal(map[string]any{
 		"base_url": server.URL,

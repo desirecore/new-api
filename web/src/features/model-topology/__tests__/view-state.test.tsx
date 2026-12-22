@@ -14,10 +14,18 @@ import { api } from '@/lib/api'
 
 import { TopologyTable } from '../components/topology-table'
 import { useTopologyView } from '../hooks/use-topology-view'
-import type { TopologySearch } from '../types'
+import type { TopologyModelQuery, TopologySearch } from '../types'
 import { detail, summary } from './fixtures'
 
 afterEach(() => vi.restoreAllMocks())
+
+function topologyRequestParams<T>(config: { params?: unknown } | undefined): T {
+  const params = config?.params
+  if (params === undefined) {
+    throw new Error('Missing topology request parameters')
+  }
+  return params as T
+}
 function wrapper() {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -46,8 +54,10 @@ it('isolates a late old-group response and keeps a successful detail after a sib
         },
       }
     }
-    const group = config?.params.group as string
-    const model = config?.params.model as string
+    const { group, model } = topologyRequestParams<{
+      group: string
+      model: string
+    }>(config)
     if (group === 'g') {
       return new Promise((resolve) => {
         resolveA = resolve
@@ -119,20 +129,19 @@ it('paginates the complete group and searches models outside the loaded pages', 
     if (url.endsWith('detail')) {
       return { data: { success: true, data: detail('org/model-a', 'vendor') } }
     }
-    const params = config?.params
-    const items = params.keyword
+    const { keyword, p: page = 1 } =
+      topologyRequestParams<TopologyModelQuery>(config)
+    const items = keyword
       ? [summary('org/model-a')]
-      : Array.from({ length: 50 }, (_, i) =>
-          summary(`m${(params.p - 1) * 50 + i}`)
-        )
+      : Array.from({ length: 50 }, (_, i) => summary(`m${(page - 1) * 50 + i}`))
     return {
       data: {
         success: true,
         data: {
           items,
-          total: params.keyword ? 1 : 120,
+          total: keyword ? 1 : 120,
           group_total: 120,
-          page: params.p,
+          page,
           page_size: 50,
         },
       },
@@ -159,7 +168,9 @@ it('paginates the complete group and searches models outside the loaded pages', 
   expect(
     get.mock.calls.some(
       ([url, config]) =>
-        url.endsWith('models') && config?.params.keyword === 'org/model-a'
+        url.endsWith('models') &&
+        (config?.params as TopologyModelQuery | undefined)?.keyword ===
+          'org/model-a'
     )
   ).toBe(true)
 })
@@ -183,7 +194,8 @@ it('restores the model from a changed URL instead of retaining an old local sele
         },
       }
     }
-    return { data: { success: true, data: detail(config?.params.model, 'X') } }
+    const { model } = topologyRequestParams<{ model: string }>(config)
+    return { data: { success: true, data: detail(model, 'X') } }
   })
   const { result, rerender } = renderHook(
     (search: TopologySearch) =>
@@ -262,7 +274,8 @@ it('loads selected table model details without expanding inline channels', async
         },
       }
     }
-    return { data: { success: true, data: detail(config?.params.model, 'X') } }
+    const { model } = topologyRequestParams<{ model: string }>(config)
+    return { data: { success: true, data: detail(model, 'X') } }
   })
   function Table() {
     const [search, setSearch] = useState({ tGroup: 'g' })
