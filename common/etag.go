@@ -3,6 +3,7 @@ package common
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"reflect"
 	"strings"
 )
@@ -19,14 +20,15 @@ var digestSeed = func() (s [sha256.Size]byte) {
 
 // ETagFor returns a weak ETag derived from the namespace and content.
 func ETagFor(namespace, content string) string {
-	buf := make([]byte, 0, sha256.Size+1+len(namespace)+1+len(content))
-	buf = append(buf, digestSeed[:]...)
-	buf = append(buf, 0)
-	buf = append(buf, namespace...)
-	buf = append(buf, 0)
-	buf = append(buf, content...)
-	digest := sha256.Sum256(buf)
-	return `W/"` + hex.EncodeToString(digest[:]) + `"`
+	// The tag covers public page content. Feed the existing wire format in
+	// order without allocating a second combined copy of both strings.
+	h := sha256.New()
+	h.Write(digestSeed[:])
+	h.Write([]byte{0})
+	io.WriteString(h, namespace)
+	h.Write([]byte{0})
+	io.WriteString(h, content)
+	return `W/"` + hex.EncodeToString(h.Sum(nil)) + `"`
 }
 
 // ETagMatches reports whether an If-None-Match header matches etag under weak

@@ -1,7 +1,7 @@
 package model
 
 import (
-	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -79,9 +79,11 @@ func IsModelPricingOption(key string) bool {
 	return slices.Contains(modelPricingOptionKeys, key)
 }
 
+// ModelPricingVersion is a replica-stable optimistic concurrency token
+// for model rates and billing expressions. Keep the existing JSON encoding.
 func ModelPricingVersion(values PricingValues) string {
 	encoded, _ := common.Marshal(values)
-	return fmt.Sprintf("%x", sha256.Sum256(encoded))
+	return hex.EncodeToString(common.Sha256Raw(encoded))
 }
 
 func defaultPricingMaps() map[string]map[string]any {

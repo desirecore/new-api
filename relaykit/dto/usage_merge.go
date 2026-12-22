@@ -282,7 +282,7 @@ func mergeGeminiTokenDetails(current []GeminiPromptTokensDetails, incoming []Gem
 			reported[normalizeGeminiModality(detail.Modality)] = true
 		}
 	}
-	merged := make([]GeminiPromptTokensDetails, 0, len(current)+len(incoming))
+	merged := make([]GeminiPromptTokensDetails, 0, max(len(current), len(incoming)))
 	for _, detail := range current {
 		if !reported[normalizeGeminiModality(detail.Modality)] {
 			merged = append(merged, detail)
