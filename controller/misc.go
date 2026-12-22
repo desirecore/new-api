@@ -3,6 +3,7 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"html"
 	"net/http"
 	"net/url"
 	"strings"
@@ -237,8 +238,8 @@ func SendEmailVerification(c *gin.Context) {
 	content := fmt.Sprintf("<p>%s</p>"+
 		"<p>%s</p>"+
 		"<p>%s</p>",
-		i18n.T(c, i18n.MsgEmailVerificationGreeting, systemName),
-		i18n.T(c, i18n.MsgEmailVerificationCode, map[string]any{"Code": code}),
+		i18n.T(c, i18n.MsgEmailVerificationGreeting, map[string]any{"SystemName": html.EscapeString(common.SystemName)}),
+		i18n.T(c, i18n.MsgEmailVerificationCode, map[string]any{"Code": html.EscapeString(code)}),
 		i18n.T(c, i18n.MsgEmailVerificationValidity, map[string]any{"Minutes": common.VerificationValidMinutes}))
 	err = common.SendEmail(subject, email, content)
 	if err != nil {
@@ -269,13 +270,13 @@ func SendPasswordResetEmail(c *gin.Context) {
 				lang = i18n.StatedLang(c)
 			}
 			systemName := map[string]any{"SystemName": common.SystemName}
-			linkParams := map[string]any{"Link": link}
+			linkParams := map[string]any{"Link": html.EscapeString(link)}
 			subject := i18n.Translate(lang, i18n.MsgEmailPasswordResetSubject, systemName)
 			content := fmt.Sprintf("<p>%s</p>"+
 				"<p>%s</p>"+
 				"<p>%s </p>"+
 				"<p>%s</p>",
-				i18n.Translate(lang, i18n.MsgEmailPasswordResetGreeting, systemName),
+				i18n.Translate(lang, i18n.MsgEmailPasswordResetGreeting, map[string]any{"SystemName": html.EscapeString(common.SystemName)}),
 				i18n.Translate(lang, i18n.MsgEmailPasswordResetLink, linkParams),
 				i18n.Translate(lang, i18n.MsgEmailPasswordResetLinkFallback, linkParams),
 				i18n.Translate(lang, i18n.MsgEmailPasswordResetValidity, map[string]any{"Minutes": common.VerificationValidMinutes}))

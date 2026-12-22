@@ -2,6 +2,7 @@ package controller
 
 import (
 	"errors"
+	"html"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -256,6 +257,9 @@ func TestEmailKeyStatusIsDerivedAndReadOnly(t *testing.T) {
 
 func TestPasswordResetUsesStoredEmailAndSingleUseToken(t *testing.T) {
 	require.NoError(t, i18n.Init())
+	previousName := common.SystemName
+	common.SystemName = "A & B <Team>"
+	t.Cleanup(func() { common.SystemName = previousName })
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}))
@@ -337,7 +341,10 @@ func TestPasswordResetUsesStoredEmailAndSingleUseToken(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.Code)
 	require.Len(t, delivered, 1)
 	assert.Equal(t, []string{victim.Email}, delivered[0].To)
-	matches := tokenRe.FindStringSubmatch(delivered[0].HTML)
+	assert.Contains(t, delivered[0].HTML, "A &amp; B &lt;Team&gt;")
+	assert.Contains(t, delivered[0].HTML, "<a href=")
+	assert.Contains(t, delivered[0].HTML, "&amp;token=")
+	matches := tokenRe.FindStringSubmatch(html.UnescapeString(delivered[0].HTML))
 	require.Len(t, matches, 3)
 	assert.Equal(t, url.QueryEscape("victim+tag@example.com"), matches[1])
 	token := matches[2]
@@ -383,7 +390,7 @@ func TestPasswordResetUsesStoredEmailAndSingleUseToken(t *testing.T) {
 	ctx.Request = httptest.NewRequest(http.MethodGet, "/api/reset_password?email="+url.QueryEscape("victim+tag@example.com"), nil)
 	SendPasswordResetEmail(ctx)
 	require.Len(t, delivered, 2)
-	failedMatches := tokenRe.FindStringSubmatch(delivered[1].HTML)
+	failedMatches := tokenRe.FindStringSubmatch(html.UnescapeString(delivered[1].HTML))
 	require.Len(t, failedMatches, 3)
 	assert.False(t, common.VerifyCodeWithKey("victim+tag@example.com", failedMatches[2], common.PasswordResetPurpose))
 

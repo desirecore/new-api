@@ -388,6 +388,23 @@ func TestXAIVideoRequests(t *testing.T) {
 		})
 	}
 
+	t.Run("video sizes take exactly two dimensions", func(t *testing.T) {
+		for _, size := range []string{"1280*720", "1280X720", "1280*720*2"} {
+			descriptor, err := callXAI(t, plugin, []string{"buildSubmitRequest"}, map[string]any{
+				"model": "grok-imagine-video", "action": "text_to_video", "baseUrl": "https://api.x.ai", "apiKey": "xai-key",
+				"requestBody": map[string]any{"prompt": "a cat", "size": size},
+			})
+			if size == "1280*720*2" {
+				require.ErrorContains(t, err, "size must be WIDTHxHEIGHT")
+				continue
+			}
+			require.NoError(t, err)
+			body := descriptor["body"].(map[string]any)
+			assert.Equal(t, "720p", body["resolution"])
+			assert.Equal(t, "16:9", body["aspect_ratio"])
+		}
+	})
+
 	t.Run("legacy task shape reaches the driver undecoded", func(t *testing.T) {
 		descriptor, err := callXAI(t, plugin, []string{"buildSubmitRequest"}, map[string]any{
 			"model": "grok-imagine-video-1.5", "action": "text_to_video", "baseUrl": "https://api.x.ai", "apiKey": "xai-key",

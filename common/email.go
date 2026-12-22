@@ -4,19 +4,16 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
+	"net/mail"
 	"net/smtp"
 	"slices"
 	"strings"
 	"time"
 )
 
-func generateMessageID() (string, error) {
-	split := strings.Split(SMTPFrom, "@")
-	if len(split) < 2 {
-		return "", fmt.Errorf("invalid SMTP account")
-	}
-	domain := strings.Split(SMTPFrom, "@")[1]
-	return fmt.Sprintf("<%d.%s@%s>", time.Now().UnixNano(), GetRandomString(12), domain), nil
+func generateMessageID(sender *mail.Address) string {
+	domain := sender.Address[strings.LastIndexByte(sender.Address, '@')+1:]
+	return fmt.Sprintf("<%d.%s@%s>", time.Now().UnixNano(), GetRandomString(12), domain)
 }
 
 func shouldUseSMTPLoginAuth() bool {
@@ -75,7 +72,12 @@ func newSMTPClient(addr string) (*smtp.Client, error) {
 	return client, nil
 }
 
+// SendEmail delivers an HTML message. Callers escape dynamic text before
+// inserting it into the localized template shared by SMTP and Resend.
 func SendEmail(subject string, receiver string, content string) error {
+	if strings.ContainsAny(receiver, "\r\n\x00") || strings.ContainsAny(SystemName, "\r\n\x00") {
+		return NewMessage("Invalid email address")
+	}
 	OptionMapRWMutex.RLock()
 	provider := OptionMap["EmailProvider"]
 	resendKey := OptionMap["ResendApiKey"]
@@ -90,28 +92,39 @@ func SendEmail(subject string, receiver string, content string) error {
 	default:
 		return NewMessage("Email sending method must be SMTP or Resend")
 	}
-	if SMTPFrom == "" { // for compatibility
-		SMTPFrom = SMTPAccount
-	}
-	id, err2 := generateMessageID()
-	if err2 != nil {
-		return err2
-	}
 	if SMTPServer == "" && SMTPAccount == "" {
 		return NewMessage("SMTP server is not configured")
 	}
+	from := SMTPFrom
+	if from == "" { // for compatibility
+		from = SMTPAccount
+	}
+	sender, err := mail.ParseAddress(from)
+	if err != nil || strings.ContainsAny(from, "\r\n\x00") {
+		return NewMessage("Invalid email address")
+	}
+	if sender.Name == "" {
+		sender.Name = SystemName
+	}
+	var to, headers []string
+	for address := range strings.SplitSeq(receiver, ";") {
+		recipient, err := mail.ParseAddress(strings.TrimSpace(address))
+		if err != nil {
+			return NewMessage("Invalid email address")
+		}
+		to = append(to, recipient.Address)
+		headers = append(headers, recipient.String())
+	}
 	encodedSubject := fmt.Sprintf("=?UTF-8?B?%s?=", base64.StdEncoding.EncodeToString([]byte(subject)))
-	mail := []byte(fmt.Sprintf("To: %s\r\n"+
-		"From: %s <%s>\r\n"+
+	message := []byte(fmt.Sprintf("To: %s\r\n"+
+		"From: %s\r\n"+
 		"Subject: %s\r\n"+
 		"Date: %s\r\n"+
 		"Message-ID: %s\r\n"+ // 添加 Message-ID 头
 		"Content-Type: text/html; charset=UTF-8\r\n\r\n%s\r\n",
-		receiver, SystemName, SMTPFrom, encodedSubject, time.Now().Format(time.RFC1123Z), id, content))
+		strings.Join(headers, ", "), sender.String(), encodedSubject, time.Now().Format(time.RFC1123Z), generateMessageID(sender), content))
 	auth := getSMTPAuth()
 	addr := fmt.Sprintf("%s:%d", SMTPServer, SMTPPort)
-	to := strings.Split(receiver, ";")
-	var err error
 	client, err := newSMTPClient(addr)
 	if err != nil {
 		return err
@@ -122,7 +135,7 @@ func SendEmail(subject string, receiver string, content string) error {
 			return err
 		}
 	}
-	if err = client.Mail(SMTPFrom); err != nil {
+	if err = client.Mail(sender.Address); err != nil {
 		return err
 	}
 	for _, receiver := range to {
@@ -134,7 +147,7 @@ func SendEmail(subject string, receiver string, content string) error {
 	if err != nil {
 		return err
 	}
-	_, err = w.Write(mail)
+	_, err = w.Write(message)
 	if err != nil {
 		return err
 	}

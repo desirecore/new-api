@@ -20,33 +20,49 @@ type WorkerRequest struct {
 	Body    json.RawMessage   `json:"body,omitempty"`
 }
 
-// DoWorkerRequest 通过Worker发送请求
+// DoWorkerRequest sends the validated destination in the JSON body only.
+// The HTTP recipient always comes from the operator's Worker configuration.
 func DoWorkerRequest(req *WorkerRequest) (*http.Response, error) {
 	if !system_setting.EnableWorker() {
 		return nil, fmt.Errorf("worker not enabled")
 	}
-	if !system_setting.WorkerAllowHttpImageRequestEnabled && !strings.HasPrefix(req.URL, "https") {
+	if req == nil {
+		return nil, fmt.Errorf("missing worker request")
+	}
+	target, err := serviceEndpoint(req.URL)
+	if err != nil {
+		return nil, fmt.Errorf("request reject: %w", err)
+	}
+	if !system_setting.WorkerAllowHttpImageRequestEnabled && target.Scheme != "https" {
 		return nil, fmt.Errorf("only support https url")
 	}
-
-	// SSRF防护：验证请求URL
-	fetchSetting := system_setting.GetFetchSetting()
-	if err := common.ValidateURLWithFetchSetting(req.URL, fetchSetting.EnableSSRFProtection, fetchSetting.AllowPrivateIp, fetchSetting.DomainFilterMode, fetchSetting.IpFilterMode, fetchSetting.DomainList, fetchSetting.IpList, fetchSetting.AllowedPorts, fetchSetting.ApplyIPFilterForDomain); err != nil {
-		return nil, fmt.Errorf("request reject: %v", err)
+	if err := ValidateSSRFProtectedFetchURL(target.String()); err != nil {
+		return nil, fmt.Errorf("request reject: %w", err)
 	}
 
-	workerUrl := system_setting.WorkerUrl
-	if !strings.HasSuffix(workerUrl, "/") {
-		workerUrl += "/"
-	}
-
-	// 序列化worker请求数据
-	workerPayload, err := common.Marshal(req)
+	worker, err := serviceEndpoint(system_setting.WorkerUrl)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal worker payload: %v", err)
+		return nil, fmt.Errorf("invalid worker URL: %w", err)
+	}
+	if !strings.HasSuffix(worker.EscapedPath(), "/") {
+		worker.Path += "/"
+		if worker.RawPath != "" {
+			worker.RawPath += "/"
+		}
 	}
 
-	return GetHttpClient().Post(workerUrl, "application/json", bytes.NewBuffer(workerPayload))
+	payload := *req
+	payload.URL = target.String()
+	workerPayload, err := common.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal worker payload: %w", err)
+	}
+	post, err := http.NewRequest(http.MethodPost, worker.String(), bytes.NewReader(workerPayload))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create worker request")
+	}
+	post.Header.Set("Content-Type", "application/json")
+	return endpointClient(GetHttpClient(), worker).Do(post)
 }
 
 func DoDownloadRequest(originUrl string, reason ...string) (resp *http.Response, err error) {

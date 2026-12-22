@@ -22,6 +22,80 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestBarkNotificationUsesConfiguredRecipient(t *testing.T) {
+	configureSSRFTestFetchSetting(t)
+	originalClient, originalWorker := ssrfProtectedHTTPClient, system_setting.WorkerUrl
+	t.Cleanup(func() {
+		ssrfProtectedHTTPClient, system_setting.WorkerUrl = originalClient, originalWorker
+	})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, "OneAPI-Bark-Notify/1.0", r.UserAgent())
+		assert.Equal(t, "/room/Plan+A%2FB/Balance+8+%26+9", r.URL.EscapedPath())
+		assert.Equal(t, "Plan A/B", r.URL.Query().Get("title"))
+		assert.Equal(t, "Balance 8 & 9", r.URL.Query().Get("body"))
+		assert.Equal(t, "ops", r.URL.Query().Get("group"))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	fetch := system_setting.GetFetchSetting()
+	fetch.AllowPrivateIp = true
+	fetch.AllowedPorts = []string{mustParseURL(t, server.URL).Port()}
+	client := newProtectedFetchHTTPClientWithProxy(nil, nil, nil, http.ProxyURL(nil))
+	t.Cleanup(client.CloseIdleConnections)
+	ssrfProtectedHTTPClient, system_setting.WorkerUrl = client, ""
+
+	data := dto.NewNotify(dto.NotifyTypeQuotaExceed, "Plan A/B", "Balance {{value}}", []any{"8 & 9"})
+	require.NoError(t, sendBarkNotify(server.URL+"/room/{{title}}/{{content}}?title={{title}}&body={{content}}&group=ops", data))
+}
+
+func TestWorkerDeliversBarkThroughOperatorEndpoint(t *testing.T) {
+	configureSSRFTestFetchSetting(t)
+	// The operator's Worker is internal; the destination in its JSON payload
+	// is subject to the public URL policy and does not need a live DNS lookup.
+	fetch := system_setting.GetFetchSetting()
+	fetch.DomainFilterMode = true
+	fetch.DomainList = []string{"notify.example.test"}
+	fetch.ApplyIPFilterForDomain = false
+	originalClient, originalWorker, originalKey := httpClient, system_setting.WorkerUrl, system_setting.WorkerValidKey
+	t.Cleanup(func() {
+		httpClient, system_setting.WorkerUrl, system_setting.WorkerValidKey = originalClient, originalWorker, originalKey
+	})
+	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/worker/?group=ops", r.URL.RequestURI())
+		assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+		var payload WorkerRequest
+		assert.NoError(t, common.DecodeJson(r.Body, &payload))
+		assert.Equal(t, http.MethodGet, payload.Method)
+		assert.Equal(t, "OneAPI-Bark-Notify/1.0", payload.Headers["User-Agent"])
+		assert.Equal(t, "https://notify.example.test/room/Plan+A%2FB?body=Balance+8+%26+9", payload.URL)
+		assert.Equal(t, "fixture-key", payload.Key)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(worker.Close)
+	httpClient, system_setting.WorkerUrl, system_setting.WorkerValidKey = worker.Client(), worker.URL+"/worker?group=ops", "fixture-key"
+	data := dto.NewNotify(dto.NotifyTypeQuotaExceed, "Plan A/B", "Balance {{value}}", []any{"8 & 9"})
+	require.NoError(t, sendBarkNotify("https://notify.example.test/room/{{title}}?body={{content}}", data))
+}
+
+func TestEndpointClientKeepsRedirectsAtConfiguredOrigin(t *testing.T) {
+	endpoint := mustParseURL(t, "https://notify.example.test/room")
+	original := &http.Client{}
+	scoped := endpointClient(original, endpoint)
+	same, err := http.NewRequest(http.MethodGet, "https://notify.example.test/room/", nil)
+	require.NoError(t, err)
+	require.NoError(t, scoped.CheckRedirect(same, nil))
+	require.Error(t, scoped.CheckRedirect(same, make([]*http.Request, 10)))
+	different, err := http.NewRequest(http.MethodGet, "https://other.example.test/room/", nil)
+	require.NoError(t, err)
+	require.Error(t, scoped.CheckRedirect(different, nil))
+	assert.Nil(t, original.CheckRedirect)
+
+	original.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	require.ErrorIs(t, endpointClient(original, endpoint).CheckRedirect(same, nil), http.ErrUseLastResponse)
+}
+
 // A low-balance reminder goes out once, on the charge that takes a wallet or
 // subscription balance below the threshold. A balance already below it earns
 // nothing more until a top-up lifts it back above the line. The site switch
@@ -188,4 +262,19 @@ func TestChannelNoticesFollowEachAdministratorsSwitch(t *testing.T) {
 			"channel_test 通道测试完成",
 		},
 	}, received)
+}
+
+func TestEmailNotifyContentEscapesTextAndKeepsQuotaTemplate(t *testing.T) {
+	notice := dto.NewNotify(dto.NotifyTypeChannelUpdate, "Models", "A & B: {{value}}", []any{"<new>"})
+	assert.Equal(t, "A &amp; B: &lt;new&gt;", emailNotifyContent(notice))
+
+	require.NoError(t, i18n.Init())
+	for _, kind := range []string{"", dto.NotifyTypeEmail} {
+		content, values := quotaNotifyContent("en", kind, "A & B", "<1")
+		body := emailNotifyContent(dto.NewNotify(dto.NotifyTypeQuotaExceed, "Quota", content, values))
+		assert.Contains(t, body, "A &amp; B")
+		assert.Contains(t, body, "&lt;1")
+		assert.Contains(t, body, "<a href=")
+		assert.Contains(t, body, "/wallet</a>")
+	}
 }

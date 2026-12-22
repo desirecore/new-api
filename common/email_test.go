@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/mail"
 	"net/smtp"
 	"strconv"
 	"strings"
@@ -293,6 +294,46 @@ func TestSendEmailUsesExplicitStartTLSWithInsecureCertificate(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for SMTP DATA")
 	}
+}
+
+func TestSendEmailFormatsMailboxesAndPreservesHTML(t *testing.T) {
+	server := newFakeSMTPServer(t)
+	defer server.close()
+	withSMTPSettings(t)
+	SMTPServer, SMTPPort = server.host, server.port
+	SMTPSSLEnabled, SMTPStartTLSEnabled = false, false
+	SMTPFrom, SMTPAccount, SMTPToken = "", "sender@example.com", ""
+	SystemName = "示例, A & B"
+	const body = "<p>验证码 <strong>123456</strong></p><a href='https://example.com/'>确认</a>"
+	require.NoError(t, SendEmail("验证", "one@example.com; 两号 <two@example.com>", body))
+	select {
+	case message := <-server.messages:
+		parsed, err := mail.ReadMessage(strings.NewReader(message))
+		require.NoError(t, err)
+		from, err := parsed.Header.AddressList("From")
+		require.NoError(t, err)
+		require.Len(t, from, 1)
+		require.Equal(t, SystemName, from[0].Name)
+		require.Equal(t, SMTPAccount, from[0].Address)
+		to, err := parsed.Header.AddressList("To")
+		require.NoError(t, err)
+		require.Len(t, to, 2)
+		require.Equal(t, "one@example.com", to[0].Address)
+		require.Equal(t, "two@example.com", to[1].Address)
+		require.Contains(t, message, body)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SMTP DATA")
+	}
+}
+
+func TestSendEmailRejectsMalformedMailboxHeaders(t *testing.T) {
+	withSMTPSettings(t)
+	SMTPServer, SMTPFrom = "localhost", "sender@example.com"
+	for _, address := range []string{"one@example.com; not-an-address", "one@example.com\n", "two\rexample.com"} {
+		require.EqualError(t, SendEmail("verification", address, "<p>123456</p>"), "Invalid email address")
+	}
+	SMTPFrom = "sender@example.com\r\n"
+	require.EqualError(t, SendEmail("verification", "one@example.com", "<p>123456</p>"), "Invalid email address")
 }
 
 func TestSendEmailExplicitStartTLSRequiresServerSupport(t *testing.T) {

@@ -2,7 +2,6 @@ package controller
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -29,19 +28,33 @@ func getWeChatIdByCode(code string) (string, error) {
 	if code == "" {
 		return "", common.NewMessage("Invalid parameters")
 	}
-	req, err := http.NewRequest("GET", fmt.Sprintf("%s/api/wechat/user?code=%s", common.WeChatServerAddress, url.QueryEscape(code)), nil)
-	if err != nil {
-		return "", err
+	// Only the operator-configured server determines the request destination.
+	base, err := url.Parse(strings.TrimSpace(common.WeChatServerAddress))
+	if err != nil || base.Hostname() == "" || base.User != nil ||
+		(base.Scheme != "http" && base.Scheme != "https") {
+		return "", errors.New("invalid WeChat server address")
 	}
+	req, err := http.NewRequest(http.MethodGet, base.JoinPath("api/wechat/user").String(), nil)
+	if err != nil {
+		return "", errors.New("invalid WeChat server address")
+	}
+	query := req.URL.Query()
+	query.Set("code", code)
+	req.URL.RawQuery = query.Encode()
 	req.Header.Set("Authorization", common.WeChatServerToken)
 	client := http.Client{
-		Timeout: 5 * time.Second,
+		Timeout:       5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	httpResponse, err := client.Do(req)
 	if err != nil {
-		return "", err
+		// A transport error can include the full URL and verification code.
+		return "", errors.New("WeChat verification request failed")
 	}
 	defer httpResponse.Body.Close()
+	if httpResponse.StatusCode != http.StatusOK {
+		return "", errors.New("WeChat verification request failed")
+	}
 	var res wechatLoginResponse
 	err = common.DecodeJson(httpResponse.Body, &res)
 	if err != nil {

@@ -352,14 +352,16 @@ func TestSecurityLoginAllPrimaryTransportsRequireAdditionalVerification(t *testi
 			case "wechat":
 				require.NoError(t, model.DB.Model(user).Update("wechat_id", "bound-wechat").Error)
 				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					assert.Equal(t, "wechat-code", r.URL.Query().Get("code"))
+					assert.Equal(t, "/api/wechat/user", r.URL.Path)
+					assert.Equal(t, "wechat-code+/=&", r.URL.Query().Get("code"))
+					assert.Len(t, r.URL.Query(), 1)
 					_, _ = w.Write([]byte(`{"success":true,"data":"bound-wechat"}`))
 				}))
 				t.Cleanup(upstream.Close)
 				previousEnabled, previousAddress := common.WeChatAuthEnabled, common.WeChatServerAddress
 				common.WeChatAuthEnabled, common.WeChatServerAddress = true, upstream.URL
 				t.Cleanup(func() { common.WeChatAuthEnabled, common.WeChatServerAddress = previousEnabled, previousAddress })
-				response = securityEnrollmentRequest("GET", "/api/oauth/wechat?code=wechat-code", "", "", service.AuthIdentity{}, WeChatAuth)
+				response = securityEnrollmentRequest("GET", "/api/oauth/wechat?code=wechat-code%2B%2F%3D%26", "", "", service.AuthIdentity{}, WeChatAuth)
 			default:
 				const slug = "unified-login-test"
 				if transport == "custom oauth" {

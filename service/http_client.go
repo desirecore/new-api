@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,6 +40,45 @@ type proxyHTTPClientCache struct {
 type proxyURLConfig struct {
 	parsedURL *url.URL
 	cacheKey  string
+}
+
+// serviceEndpoint returns an explicit HTTP(S) origin. Operator-configured
+// services may be on an internal network; user-selected destinations
+// still need the fetch policy in addition to this structural check.
+func serviceEndpoint(raw string) (*url.URL, error) {
+	endpoint, err := url.Parse(raw)
+	if err != nil || endpoint.Hostname() == "" || endpoint.User != nil ||
+		(endpoint.Scheme != "https" && endpoint.Scheme != "http") || strings.ContainsAny(endpoint.Host, "{}") {
+		return nil, fmt.Errorf("expected an absolute HTTP(S) service URL without credentials")
+	}
+	if text := endpoint.Port(); text != "" {
+		port, err := strconv.Atoi(text)
+		if err != nil || port < 1 || port > 65535 {
+			return nil, fmt.Errorf("invalid service port")
+		}
+	}
+	endpoint.Fragment, endpoint.RawFragment = "", ""
+	return endpoint, nil
+}
+
+// endpointClient confines redirects to the configured recipient. Keep the
+// shared client's transport, timeouts and redirect checks intact.
+func endpointClient(client *http.Client, endpoint *url.URL) *http.Client {
+	scoped := *client
+	scheme, host, check := endpoint.Scheme, endpoint.Host, client.CheckRedirect
+	scoped.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if next.URL.User != nil || next.URL.Scheme != scheme || !strings.EqualFold(next.URL.Host, host) {
+			return fmt.Errorf("redirect outside the configured service origin")
+		}
+		if check != nil {
+			return check(next, via)
+		}
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &scoped
 }
 
 func checkRedirect(req *http.Request, via []*http.Request) error {

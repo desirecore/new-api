@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -709,32 +710,28 @@ type GeminiModelsResponse struct {
 	NextPageToken string            `json:"nextPageToken"`
 }
 
-func FetchGeminiModels(baseURL, apiKey string, setting dto.ChannelSettings) ([]string, error) {
-	client, err := service.GetHttpClientWithProxySettings(setting.Proxy, setting)
+func FetchGeminiModels(baseURL, apiKey string, setting dto.ChannelSettings, preview bool) ([]string, error) {
+	base, err := url.Parse(baseURL)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create HTTP client: %v", err)
+		return nil, errors.New("invalid Gemini server address")
 	}
+	endpoint := base.JoinPath("v1beta/models")
+	headers := make(http.Header)
+	headers.Set("x-goog-api-key", apiKey)
 
 	allModels := make([]string, 0)
 	nextPageToken := ""
 	maxPages := 100 // Safety limit to prevent infinite loops
 
 	for range maxPages {
-		url := fmt.Sprintf("%s/v1beta/models", baseURL)
 		if nextPageToken != "" {
-			url = fmt.Sprintf("%s?pageToken=%s", url, nextPageToken)
+			query := endpoint.Query()
+			query.Set("pageToken", nextPageToken)
+			endpoint.RawQuery = query.Encode()
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		request, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-		if err != nil {
-			cancel()
-			return nil, fmt.Errorf("failed to create request: %v", err)
-		}
-
-		request.Header.Set("x-goog-api-key", apiKey)
-
-		response, err := client.Do(request)
+		response, err := service.SendModelListRequest(ctx, baseURL, endpoint.String(), setting, headers, preview)
 		if err != nil {
 			cancel()
 			return nil, fmt.Errorf("request failed: %v", err)

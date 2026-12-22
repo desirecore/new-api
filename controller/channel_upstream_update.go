@@ -336,7 +336,7 @@ func sanitizeAdvancedCustomRequestError(err error, key string, requestURL string
 }
 
 func getFetchModelsResponseBody(origin, requestURL string, channel *model.Channel, headers http.Header, preview bool) ([]byte, error) {
-	response, err := sendFetchModelsRequest(origin, requestURL, channel, headers, preview)
+	response, err := service.SendModelListRequest(context.Background(), origin, requestURL, channel.GetSetting(), headers, preview)
 	if err != nil {
 		return nil, err
 	}
@@ -349,76 +349,6 @@ func readFetchModelsResponse(response *http.Response) ([]byte, error) {
 		return nil, fmt.Errorf("status code: %d", response.StatusCode)
 	}
 	return io.ReadAll(response.Body)
-}
-
-// modelListRequest permits only the origin declared for the chosen channel
-// route. A generated path or query (including route authentication) must
-// never select another destination. Preview URLs also need fetch approval.
-func modelListRequest(origin, requestURL string, preview bool) (*http.Request, error) {
-	base, err := url.Parse(origin)
-	if err != nil || base.Hostname() == "" || base.User != nil ||
-		(base.Scheme != "http" && base.Scheme != "https") {
-		return nil, errors.New("invalid model list origin")
-	}
-	target, err := url.Parse(requestURL)
-	if err != nil || target.User != nil || target.Scheme != base.Scheme || target.Host != base.Host {
-		return nil, errors.New("model list URL must match the configured origin")
-	}
-	if preview {
-		if err := service.ValidateSSRFProtectedFetchURL(target.String()); err != nil {
-			return nil, errors.New("model list URL blocked by fetch policy")
-		}
-	}
-	// Construct the request using only the approved authority. Preserve
-	// escaped paths and the exact query produced by the route adaptor.
-	endpoint := url.URL{Scheme: base.Scheme, Host: base.Host, Path: target.Path,
-		RawPath: target.RawPath, RawQuery: target.RawQuery, ForceQuery: target.ForceQuery}
-	return http.NewRequest(http.MethodGet, endpoint.String(), nil)
-}
-
-// sendFetchModelsRequest sends a model list request through the channel's
-// proxy and TLS setting. The caller closes the response body.
-func sendFetchModelsRequest(origin, requestURL string, channel *model.Channel, headers http.Header, preview bool) (*http.Response, error) {
-	request, err := modelListRequest(origin, requestURL, preview)
-	if err != nil {
-		return nil, err
-	}
-	for name, values := range headers {
-		for _, value := range values {
-			request.Header.Add(name, value)
-		}
-		if strings.EqualFold(name, "Host") {
-			request.Host = headers.Get(name)
-		}
-	}
-	setting := channel.GetSetting()
-	var client *http.Client
-	if preview && strings.TrimSpace(setting.Proxy) == "" {
-		client = service.GetSSRFProtectedHTTPClient()
-		if client == nil {
-			return nil, errors.New("model list HTTP client is not initialized")
-		}
-	} else {
-		client, err = service.GetHttpClientWithProxySettings(setting.Proxy, setting)
-		if err != nil {
-			return nil, err
-		}
-	}
-	// Never forward channel credentials to a different origin.
-	modelClient := *client
-	modelClient.CheckRedirect = func(next *http.Request, via []*http.Request) error {
-		if next.URL.Scheme != request.URL.Scheme || !strings.EqualFold(next.URL.Host, request.URL.Host) || next.URL.User != nil {
-			return http.ErrUseLastResponse
-		}
-		if client.CheckRedirect != nil {
-			return client.CheckRedirect(next, via)
-		}
-		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
-		}
-		return nil
-	}
-	return modelClient.Do(request)
 }
 
 func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
@@ -443,7 +373,7 @@ func fetchChannelModelIDs(channel *model.Channel, preview bool) ([]string, error
 
 	if channel.Type == constant.ChannelTypeOllama {
 		key := strings.TrimSpace(strings.Split(channel.Key, "\n")[0])
-		models, err := ollama.FetchOllamaModels(baseURL, key)
+		models, err := ollama.FetchOllamaModels(baseURL, key, channel.GetSetting(), preview)
 		if err != nil {
 			return nil, err
 		}
@@ -458,7 +388,7 @@ func fetchChannelModelIDs(channel *model.Channel, preview bool) ([]string, error
 			return nil, fmt.Errorf("failed to get channel key: %w", apiErr)
 		}
 		key = strings.TrimSpace(key)
-		models, err := gemini.FetchGeminiModels(baseURL, key, channel.GetSetting())
+		models, err := gemini.FetchGeminiModels(baseURL, key, channel.GetSetting(), preview)
 		if err != nil {
 			return nil, err
 		}

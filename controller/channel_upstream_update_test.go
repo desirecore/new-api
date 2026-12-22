@@ -212,22 +212,6 @@ func allowModelPreviewServer(t *testing.T, server *httptest.Server) {
 	service.InitHttpClient()
 }
 
-func TestModelListRequestUsesConfiguredOrigin(t *testing.T) {
-	const origin = "https://catalog.example/v2"
-	const route = origin + "/some%2Fmodel?scope=models%2Fread"
-	req, err := modelListRequest(origin, route, false)
-	require.NoError(t, err)
-	require.Equal(t, route, req.URL.String())
-	require.Equal(t, http.MethodGet, req.Method)
-	for _, other := range []string{
-		"https://another.example/v2", "http://catalog.example/v2", "https://catalog.example:8443/v2",
-	} {
-		req, err := modelListRequest(origin, other, false)
-		require.Error(t, err)
-		require.Nil(t, req)
-	}
-}
-
 func TestFetchModelsPreviewUsesFetchPolicyForAbsoluteRoute(t *testing.T) {
 	settings := system_setting.GetFetchSetting()
 	original := *settings
@@ -237,6 +221,51 @@ func TestFetchModelsPreviewUsesFetchPolicyForAbsoluteRoute(t *testing.T) {
 	channel := newAdvancedCustomModelListChannel("https://provider.example", "preview-key", "https://catalog.example:8443/models", nil)
 	_, err := fetchChannelModelIDs(channel, true)
 	require.EqualError(t, err, "model list URL blocked by fetch policy")
+}
+
+func TestFetchModelsNativeCatalogs(t *testing.T) {
+	const page = "next+/&=二"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/proxy/v1beta/models":
+			assert.Equal(t, "catalog-key", r.Header.Get("x-goog-api-key"))
+			if r.URL.Query().Get("pageToken") == "" {
+				_, _ = w.Write([]byte(`{"models":[{"name":"models/first"}],"nextPageToken":"next+/&=二"}`))
+				return
+			}
+			assert.Equal(t, page, r.URL.Query().Get("pageToken"))
+			_, _ = w.Write([]byte(`{"models":[{"name":"models/second"}]}`))
+		case "/proxy/api/tags":
+			assert.Equal(t, "Bearer catalog-key", r.Header.Get("Authorization"))
+			_, _ = w.Write([]byte(`{"models":[{"name":"local"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	base := server.URL + "/proxy/"
+	for _, tt := range []struct {
+		name string
+		kind int
+		want []string
+	}{
+		{"Gemini", constant.ChannelTypeGemini, []string{"first", "second"}},
+		{"Ollama", constant.ChannelTypeOllama, []string{"local"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			allowModelPreviewServer(t, server)
+			channel := &model.Channel{Type: tt.kind, BaseURL: &base, Key: "catalog-key"}
+			models, err := fetchChannelModelIDs(channel, true)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, models)
+			system_setting.GetFetchSetting().AllowedPorts = []string{"443"}
+			_, err = fetchChannelModelIDs(channel, true)
+			require.ErrorContains(t, err, "blocked by fetch policy")
+			models, err = fetchChannelUpstreamModelIDs(channel)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, models)
+		})
+	}
 }
 
 func TestFetchModelsAdvancedCustomCreatePreview(t *testing.T) {
