@@ -182,6 +182,17 @@ func effectiveModelPricing(values map[string]map[string]any, name string) Pricin
 		}
 	}
 	mode, _ := result["billing_setting.billing_mode"].(string)
+	if name == bailianstream.ModelQwen {
+		if _, explicit := result["billing_setting.billing_mode"]; !explicit {
+			mode = billing_setting.BillingModeRatio
+		}
+		input, _ := result["ModelRatio"].(float64)
+		output, _ := result["CompletionRatio"].(float64)
+		if result["ModelPrice"] != nil || !validASRTokenRates(mode, input, output) {
+			return PricingValues{}
+		}
+		return PricingValues{"ModelRatio": input, "CompletionRatio": output, "billing_setting.billing_mode": mode}
+	}
 	if name == bailianstream.ModelFun {
 		// The editor keeps legacy drafts in Configured for reset, but a
 		// dormant, conflicting or self-use token rate is never effective.
@@ -270,10 +281,10 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 				nameSet[name] = true
 			}
 		}
-		// Enabled ASR channels need their seconds schema even before an
-		// administrator has entered a rate. This supplies no default price.
+		// Show enabled ASR models to administrators before their first
+		// price is configured. This supplies no default price.
 		for _, name := range GetEnabledModels() {
-			if _, builtin := builtins[name]; builtin || name == bailianstream.ModelFun {
+			if _, builtin := builtins[name]; builtin || IsBailianASRModel(name) {
 				nameSet[name] = true
 			}
 		}

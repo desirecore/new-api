@@ -292,3 +292,39 @@ func TestBailianASRRequiresUnambiguousSecondsPricing(t *testing.T) {
 	assert.Equal(t, 1000, getTokenRemainQuota(t, 2))
 	assert.Zero(t, countLogs(t))
 }
+
+func TestBailianASRSubscriptionOverrunKeepsFundedUsage(t *testing.T) {
+	c, info := asrBillingFixture(t, bailianstream.ModelQwen, 1000)
+	info.UserSetting.BillingPreference = "subscription_only"
+	require.NoError(t, model.DB.AutoMigrate(&model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}))
+	plan := &model.SubscriptionPlan{Title: "ASR test", Enabled: true}
+	require.NoError(t, model.DB.Create(plan).Error)
+	t.Cleanup(func() {
+		model.DB.Where("request_id = ?", info.RequestId).Delete(&model.SubscriptionPreConsumeRecord{})
+		model.DB.Delete(plan)
+	})
+	seedSubscription(t, 71, 1, 13, 0)
+	require.NoError(t, model.DB.Model(&model.UserSubscription{}).Where("id = ?", 71).Update("plan_id", plan.Id).Error)
+	b, err := PrepareBailianASR(c, info)
+	require.NoError(t, err)
+	require.Equal(t, 13, info.Billing.GetPreConsumedQuota())
+	u := bailianstream.Usage{InputTokens: 80, OutputTokens: 16, TotalTokens: 96}
+	require.Error(t, b.Reserve(u))
+	require.Error(t, b.Finish(u))
+	require.Error(t, b.Finish(u))
+	assert.False(t, info.Billing.NeedsRefund())
+	var sub model.UserSubscription
+	require.NoError(t, model.DB.First(&sub, 71).Error)
+	assert.EqualValues(t, 13, sub.AmountUsed)
+	assert.Equal(t, 1000, getUserQuota(t, 1))
+	assert.Equal(t, 987, getTokenRemainQuota(t, 2))
+	assert.EqualValues(t, 1, countLogs(t))
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, 13, log.Quota)
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.Equal(t, "subscription", other["billing_source"])
+	assert.Equal(t, 0.0, other["wallet_quota_deducted"])
+	assert.Equal(t, 42.0, other["admin_info"].(map[string]any)["asr_unpaid_quota"])
+}

@@ -127,6 +127,9 @@ func GetModelSupportEndpointTypes(model string) []constant.EndpointType {
 }
 
 func getPricingEndpointTypesForAbility(ability AbilityWithChannel, advancedCustomConfigs map[int]*dto.AdvancedCustomConfig) []constant.EndpointType {
+	if ability.ChannelType == constant.ChannelTypeAli && IsBailianASRModel(ability.Model) {
+		return []constant.EndpointType{constant.EndpointTypeBailianASRStream}
+	}
 	if !pricingUsesRelayRoutes(ability.ChannelType) {
 		return common.GetEndpointTypesByChannelType(ability.ChannelType, ability.Model)
 	}
@@ -381,6 +384,22 @@ func updatePricing() {
 			pricing.Tags = meta.Tags
 			pricing.VendorID = meta.VendorID
 		}
+		if IsBailianASRModel(model) {
+			rates, configured := GetBailianASRRates(model)
+			if !configured {
+				continue
+			}
+			if model == bailianstream.ModelFun {
+				pricing.BillingMode = billing_setting.BillingModeTieredExpr
+				pricing.BillingExpr = rates.SecondsExpr
+				pricing.BillingUsageSchema = bailianASRUsageSchema()
+			} else {
+				pricing.ModelRatio = rates.ModelRatio
+				pricing.CompletionRatio = rates.CompletionRatio
+			}
+			pricingMap = append(pricingMap, pricing)
+			continue
+		}
 		modelPrice, findPrice := ratio_setting.GetModelPrice(model, false)
 		if findPrice {
 			pricing.ModelPrice = modelPrice
@@ -429,15 +448,7 @@ func updatePricing() {
 				usageModel = target.Declared
 			}
 		}
-		if model == bailianstream.ModelFun {
-			// Do not advertise a per-request, token or missing price for a
-			// route that only accepts an explicit duration expression.
-			if _, err := BailianASRSecondsPrice(model, pricing.BillingExpr); err != nil || findPrice ||
-				ratio_setting.HasConfiguredModelRatio(model) {
-				continue
-			}
-			pricing.BillingUsageSchema = bailianASRUsageSchema()
-		} else if ok && plugin != nil {
+		if ok && plugin != nil {
 			usageSchema, usageExamples := plugin.Meta.UsageForModel(usageModel)
 			pricing.BillingUsageSchema = jsplugin.CloneUsageSchema(usageSchema)
 			pricing.BillingUsageExamples = jsplugin.CloneUsageExamples(usageExamples)

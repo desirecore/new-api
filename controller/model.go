@@ -271,7 +271,11 @@ func ListModels(c *gin.Context, modelType int) {
 				continue
 			}
 		}
-		if !acceptUnsetRatioModel && !helper.HasModelBillingConfig(modelName) {
+		if model.IsBailianASRModel(modelName) {
+			if _, configured := model.GetBailianASRRates(modelName); !configured {
+				continue
+			}
+		} else if !acceptUnsetRatioModel && !helper.HasModelBillingConfig(modelName) {
 			continue
 		}
 		userModelNames = append(userModelNames, modelName)

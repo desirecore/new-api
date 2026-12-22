@@ -80,8 +80,10 @@ func TestBailianASRSecondsPricing(t *testing.T) {
 	assert.Equal(t, "tiered_expr", catalog[name].BillingMode)
 	assert.Equal(t, expr, catalog[name].BillingExpr)
 	assert.NotEqual(t, 1, catalog[name].QuotaType)
-	require.Contains(t, catalog, bailianstream.ModelQwen)
-	assert.Empty(t, catalog[bailianstream.ModelQwen].BillingUsageSchema)
+	assert.NotContains(t, catalog, bailianstream.ModelQwen)
+	assert.Equal(t, []constant.EndpointType{constant.EndpointTypeBailianASRStream}, catalog[name].SupportedEndpointTypes)
+	assert.Equal(t, common.EndpointInfo{Path: "/v1/audio/transcriptions/stream", Method: "GET"},
+		GetSupportedEndpointMap()[string(constant.EndpointTypeBailianASRStream)])
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"fun-asr-realtime":0.1}`))
 	InvalidatePricingCache()
 	assert.NotContains(t, pricingByModel(GetPricing()), name)
@@ -89,6 +91,46 @@ func TestBailianASRSecondsPricing(t *testing.T) {
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"fun-asr-realtime":3}`))
 	InvalidatePricingCache()
 	assert.NotContains(t, pricingByModel(GetPricing()), name)
+}
+
+func TestBailianASRTokenPricingRequiresExplicitRates(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	require.NoError(t, DB.AutoMigrate(&Option{}))
+	prices, ratios, completion := ratio_setting.ModelPrice2JSONString(), ratio_setting.ModelRatio2JSONString(), ratio_setting.CompletionRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices))
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(ratios))
+		require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(completion))
+	})
+	const name = bailianstream.ModelQwen
+	insertPricingEndpointChannel(t, 952, constant.ChannelTypeAli, dto.ChannelOtherSettings{})
+	insertPricingEndpointAbility(t, 952, name)
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString("{}"))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(common.GetJsonString(map[string]float64{name: 3})))
+	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString("{}"))
+	assert.NotContains(t, pricingByModel(GetPricing()), name)
+	for _, draft := range []PricingValues{
+		{}, {"ModelRatio": 3.0}, {"CompletionRatio": 0.75}, {"ModelRatio": 0.0, "CompletionRatio": 0.75},
+		{"ModelRatio": 3.0, "CompletionRatio": 0.0},
+		{"ModelRatio": 3.0, "CompletionRatio": 0.75, "ModelPrice": 1.0},
+		{"ModelRatio": 3.0, "CompletionRatio": 0.75, "billing_setting.billing_mode": "tiered_expr", "billing_setting.billing_expr": `tier("base", p * 3)`},
+	} {
+		effective, err := PreviewModelPricing(name, draft)
+		require.NoError(t, err)
+		assert.Empty(t, effective)
+	}
+	effective, err := PreviewModelPricing(name, PricingValues{"ModelRatio": 3.0, "CompletionRatio": 0.75})
+	require.NoError(t, err)
+	assert.Equal(t, 3.0, effective["ModelRatio"])
+	assert.Equal(t, 0.75, effective["CompletionRatio"])
+	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(common.GetJsonString(map[string]float64{name: 0.75})))
+	InvalidatePricingCache()
+	catalog := pricingByModel(GetPricing())
+	require.Contains(t, catalog, name)
+	assert.Equal(t, 3.0, catalog[name].ModelRatio)
+	assert.Equal(t, 0.75, catalog[name].CompletionRatio)
+	assert.Empty(t, catalog[name].BillingUsageSchema)
+	assert.Equal(t, []constant.EndpointType{constant.EndpointTypeBailianASRStream}, catalog[name].SupportedEndpointTypes)
 }
 
 func pricingUsagePluginSource(version, usageSchema string) string {

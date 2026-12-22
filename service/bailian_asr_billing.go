@@ -14,7 +14,6 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
@@ -52,9 +51,9 @@ func PrepareBailianASR(c *gin.Context, info *relaycommon.RelayInfo) (*BailianASR
 	priceError := func() error {
 		return errors.New(i18n.T(c, i18n.MsgRelayModelPriceNotConfigured, map[string]any{"Model": name}))
 	}
-	_, perCall := ratio_setting.GetModelPrice(name, false)
+	rates, configured := model.GetBailianASRRates(name)
 	if info.GetBillingModelName() != name || (info.UpstreamModelName != "" && info.UpstreamModelName != name) ||
-		perCall || info.UsePrice || info.PriceData.UsePrice || info.TieredBillingSnapshot != nil ||
+		!configured || info.UsePrice || info.PriceData.UsePrice || info.TieredBillingSnapshot != nil ||
 		info.PriceData.QuotaToPreConsume != 0 || info.FinalPreConsumedQuota != 0 ||
 		!validASRRate(group.GroupRatio) || group.HasSpecialRatio && group.GroupSpecialRatio != group.GroupRatio {
 		return nil, priceError()
@@ -64,19 +63,14 @@ func PrepareBailianASR(c *gin.Context, info *relaycommon.RelayInfo) (*BailianASR
 	// upstream socket. Never interpret a legacy per-call price as a second.
 	b := &BailianASRBilling{ctx: c, info: info}
 	price := types.PriceData{GroupRatioInfo: group, ModelPrice: -1}
-	mode := billing_setting.GetBillingMode(name)
 	switch name {
 	case bailianstream.ModelFun:
-		expr, ok := billing_setting.GetBillingExpr(name)
-		if mode != billing_setting.BillingModeTieredExpr || !ok || ratio_setting.HasConfiguredModelRatio(name) ||
-			!validASRRate(common.QuotaPerUnit) {
-			return nil, priceError()
-		}
-		if _, err := model.BailianASRSecondsPrice(name, expr); err != nil {
+		expr := rates.SecondsExpr
+		if !validASRRate(common.QuotaPerUnit) {
 			return nil, priceError()
 		}
 		b.seconds = &billingexpr.BillingSnapshot{
-			BillingMode: mode, ModelName: name, TaskUsageBilling: true,
+			BillingMode: billing_setting.BillingModeTieredExpr, ModelName: name, TaskUsageBilling: true,
 			ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), ExprVersion: billingexpr.ExprVersion(expr),
 			QuotaPerUnit: common.QuotaPerUnit, GroupRatio: group.GroupRatio,
 		}
@@ -90,11 +84,8 @@ func PrepareBailianASR(c *gin.Context, info *relaycommon.RelayInfo) (*BailianASR
 		b.seconds.EstimatedTier = initial.MatchedTier
 		price.QuotaToPreConsume = initial.ActualQuotaAfterGroup
 	case bailianstream.ModelQwen:
-		price.ModelRatio = ratio_setting.GetModelRatioCopy()[name]
-		price.CompletionRatio = ratio_setting.GetCompletionRatioCopy()[name]
-		if mode != billing_setting.BillingModeRatio || !validASRRate(price.ModelRatio) || !validASRRate(price.CompletionRatio) {
-			return nil, priceError()
-		}
+		price.ModelRatio = rates.ModelRatio
+		price.CompletionRatio = rates.CompletionRatio
 		// The configured base unit already is an audio input token.
 		price.AudioRatio = 1
 		b.unit = decimal.NewFromFloat(price.ModelRatio).Mul(decimal.NewFromFloat(group.GroupRatio))
@@ -228,14 +219,26 @@ func (b *BailianASRBilling) Finish(usage bailianstream.Usage) error {
 		info.Billing.Refund(b.ctx)
 		return b.finishErr
 	}
+	var unpaid int
 	if err := SettleBilling(b.ctx, info, b.quota); err != nil {
 		b.finishErr = errors.Join(b.finishErr, err)
 		if info.Billing.NeedsRefund() {
-			info.Billing.Refund(b.ctx)
-			return b.finishErr
+			reserved := info.Billing.GetPreConsumedQuota()
+			if info.BillingSource != BillingSourceSubscription || reserved <= 0 || reserved >= b.quota {
+				info.Billing.Refund(b.ctx)
+				return b.finishErr
+			}
+			// A subscription can run out after audio has already been accepted.
+			// Commit only the funded portion. Fail the stream and retain the
+			// shortfall for reconciliation without switching to the wallet.
+			if commitErr := info.Billing.Settle(reserved); commitErr != nil {
+				b.finishErr = errors.Join(b.finishErr, commitErr)
+				return b.finishErr
+			}
+			unpaid, b.quota = b.quota-reserved, reserved
 		}
-		// Funding was committed even though the token adjustment failed.
-		// The wallet ledger still needs the matching consume log.
+		// If only the token adjustment failed, funding is already committed.
+		// The account still needs a matching consume log.
 	}
 	model.UpdateUserUsedQuotaAndRequestCount(info.UserId, b.quota)
 	model.UpdateChannelUsedQuota(info.ChannelId, b.quota)
@@ -255,6 +258,9 @@ func (b *BailianASRBilling) Finish(usage bailianstream.Usage) error {
 		other.SetPublic("frt", nil)
 	}
 	other.SetAdmin("usage_billing_path", usageBillingPathUpstream)
+	if unpaid > 0 {
+		other.SetAdmin("asr_unpaid_quota", unpaid)
+	}
 	if b.usage.Duration > 0 {
 		other.SetPublic("asr_duration_seconds", b.usage.Duration)
 	}
