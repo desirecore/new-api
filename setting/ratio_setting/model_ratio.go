@@ -685,6 +685,15 @@ func GetModelRatioCopy() map[string]float64 {
 	return modelRatioMap.ReadAll()
 }
 
+// GetExactModelRatios reads the two configured entries for a single model.
+// It does not apply aliases, self-use prices or completion defaults. A zero
+// value is distinct from a missing entry, so callers decide if free is valid.
+func GetExactModelRatios(name string) (input, completion float64, ok bool) {
+	input, hasInput := modelRatioMap.Get(name)
+	completion, hasCompletion := completionRatioMap.Get(name)
+	return input, completion, hasInput && hasCompletion
+}
+
 func GetModelPriceCopy() map[string]float64 {
 	return modelPriceMap.ReadAll()
 }

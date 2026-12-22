@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/relay/bailianstream"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -422,6 +423,16 @@ func getJSONStringValue(result ojson.Result, field string) (string, error) {
 }
 
 func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
+	// Authorize the model before the upgrade. Multipart transcription defaults
+	// are only valid for the existing batch endpoint.
+	if c.Request.URL.Path == "/v1/audio/transcriptions/stream" {
+		query := c.Request.URL.Query()
+		models := query["model"]
+		if len(query) != 1 || len(models) != 1 || !bailianstream.SupportsModel(models[0]) {
+			return nil, false, errors.New("expected one supported streaming ASR model")
+		}
+		return &ModelRequest{Model: models[0]}, true, nil
+	}
 	var modelRequest ModelRequest
 	shouldSelectChannel := true
 	var err error

@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
+	"github.com/QuantumNous/new-api/relay/bailianstream"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
@@ -500,6 +501,43 @@ func TestListModelsIncludesTieredBillingModel(t *testing.T) {
 	require.True(t, ok)
 	require.Empty(t, missingExprPricing.BillingMode)
 	require.Empty(t, missingExprPricing.BillingExpr)
+}
+
+func TestListModelsBailianASRRequiresExplicitPricingEvenInSelfUseMode(t *testing.T) {
+	withSelfUseModeEnabled(t)
+	withTieredBillingConfig(t, map[string]string{}, map[string]string{})
+	db := setupModelListControllerTestDB(t)
+	const name = bailianstream.ModelQwen
+	prices, ratios, completion := ratio_setting.ModelPrice2JSONString(), ratio_setting.ModelRatio2JSONString(), ratio_setting.CompletionRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices))
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(ratios))
+		require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(completion))
+	})
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString("{}"))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(common.GetJsonString(map[string]float64{name: 3})))
+	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString("{}"))
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "default", Model: name, ChannelId: 1, Enabled: true},
+		{Group: "default", Model: bailianstream.ModelFun, ChannelId: 1, Enabled: true},
+		{Group: "default", Model: bailianstream.ModelQwenMessage, ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "generic-unpriced", ChannelId: 1, Enabled: true},
+	}).Error)
+	list := func() map[string]struct{} {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+		ListModels(ctx, constant.ChannelTypeOpenAI)
+		return decodeListModelsResponse(t, recorder)
+	}
+	require.Equal(t, map[string]struct{}{"generic-unpriced": {}}, list())
+	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(common.GetJsonString(map[string]float64{name: 0.75})))
+	require.Equal(t, map[string]struct{}{"generic-unpriced": {}, name: {}}, list())
+	const message = bailianstream.ModelQwenMessage
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(common.GetJsonString(map[string]float64{name: 3, message: 1})))
+	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(common.GetJsonString(map[string]float64{name: 0.75, message: 0.5})))
+	require.Equal(t, map[string]struct{}{"generic-unpriced": {}, name: {}, message: {}}, list())
 }
 
 func TestListModelsUsesAdvancedCustomEndpointTypesFromPricingCache(t *testing.T) {

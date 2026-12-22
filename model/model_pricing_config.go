@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/relay/bailianstream"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -181,6 +182,27 @@ func effectiveModelPricing(values map[string]map[string]any, name string) Pricin
 		}
 	}
 	mode, _ := result["billing_setting.billing_mode"].(string)
+	if bailianstream.IsQwenModel(name) {
+		if _, explicit := result["billing_setting.billing_mode"]; !explicit {
+			mode = billing_setting.BillingModeRatio
+		}
+		input, _ := result["ModelRatio"].(float64)
+		output, _ := result["CompletionRatio"].(float64)
+		if result["ModelPrice"] != nil || !validASRTokenRates(mode, input, output) {
+			return PricingValues{}
+		}
+		return PricingValues{"ModelRatio": input, "CompletionRatio": output, "billing_setting.billing_mode": mode}
+	}
+	if name == bailianstream.ModelFun {
+		// The editor keeps legacy drafts in Configured for reset, but a
+		// dormant, conflicting or self-use token rate is never effective.
+		expression, _ := result["billing_setting.billing_expr"].(string)
+		if _, err := BailianASRSecondsPrice(name, expression); err != nil ||
+			mode != billing_setting.BillingModeTieredExpr || result["ModelPrice"] != nil || result["ModelRatio"] != nil {
+			return PricingValues{}
+		}
+		return result
+	}
 	if mode == "" {
 		_, hasPrice := result["ModelPrice"]
 		_, hasRatio := result["ModelRatio"]
@@ -259,10 +281,10 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 				nameSet[name] = true
 			}
 		}
-		// A built-in price is listed once it is saved or an enabled channel
-		// serves its model; unused built-ins stay out of the full snapshot.
+		// Show enabled ASR models to administrators before their first
+		// price is configured. This supplies no default price.
 		for _, name := range GetEnabledModels() {
-			if _, builtin := builtins[name]; builtin {
+			if _, builtin := builtins[name]; builtin || bailianstream.SupportsModel(name) {
 				nameSet[name] = true
 			}
 		}
@@ -280,7 +302,9 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 			ModelPricingDescription: ModelPricingDescription{Effective: effectiveModelPricing(values, name)}}
 		entry.CacheWriteMode = ResolveCacheWriteMode(name, configured)
 		entry.BillingDetails = ResolveLegacyBillingDetails(name, entry.Effective, configured)
-		if plugin, ok := generation.GetByModel(name); ok {
+		if name == bailianstream.ModelFun {
+			entry.UsageSchema = bailianASRUsageSchema()
+		} else if plugin, ok := generation.GetByModel(name); ok {
 			entry.UsageSchema, _ = plugin.Meta.UsageForModel(name)
 		} else if target, ok := ResolveTaskModelAlias(generation, name); ok {
 			if plugin, ok := generation.Get(target.PluginKey); ok {
@@ -503,6 +527,19 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 	if strings.TrimSpace(name) == "" {
 		return errors.New("model name is required")
 	}
+	if name == bailianstream.ModelFun && len(values) != 0 {
+		mode, explicit := values["billing_setting.billing_mode"]
+		_, hasPrice := values["ModelPrice"]
+		_, hasRatio := values["ModelRatio"]
+		if hasPrice || hasRatio || (explicit && mode != billing_setting.BillingModeTieredExpr) {
+			// Bulk updates can contain an unchanged legacy entry. Let the
+			// administrator edit other models while Fun-ASR stays disabled.
+			if ModelPricingVersion(previous) == ModelPricingVersion(values) {
+				return nil
+			}
+			return errors.New("reset legacy Fun-ASR pricing before setting a price per second")
+		}
+	}
 	generation := jsplugin.DefaultRegistry.Generation()
 	previousVariants, _ := previous[billing_setting.PluginBillingExprOption].(map[string]any)
 	variants := map[string]any{}
@@ -552,6 +589,15 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 			expression, ok := value.(string)
 			if !ok || strings.TrimSpace(expression) == "" {
 				return errors.New("billing expression is required")
+			}
+			if name == bailianstream.ModelFun {
+				if _, err := BailianASRSecondsPrice(name, expression); err != nil {
+					return err
+				}
+				if err := billing_setting.SmokeTestTaskExpr(expression, bailianASRUsageSchema()); err != nil {
+					return err
+				}
+				continue
 			}
 			// Even a model expression currently shadowed by every provider must
 			// compile; only its schema-specific smoke tests can be skipped.

@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/relay/bailianstream"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -126,6 +127,9 @@ func GetModelSupportEndpointTypes(model string) []constant.EndpointType {
 }
 
 func getPricingEndpointTypesForAbility(ability AbilityWithChannel, advancedCustomConfigs map[int]*dto.AdvancedCustomConfig) []constant.EndpointType {
+	if ability.ChannelType == constant.ChannelTypeAli && bailianstream.SupportsModel(ability.Model) {
+		return []constant.EndpointType{constant.EndpointTypeBailianASRStream}
+	}
 	if !pricingUsesRelayRoutes(ability.ChannelType) {
 		return common.GetEndpointTypesByChannelType(ability.ChannelType, ability.Model)
 	}
@@ -379,6 +383,22 @@ func updatePricing() {
 			pricing.Icon = meta.Icon
 			pricing.Tags = meta.Tags
 			pricing.VendorID = meta.VendorID
+		}
+		if bailianstream.SupportsModel(model) {
+			rates, configured := GetBailianASRRates(model)
+			if !configured {
+				continue
+			}
+			if model == bailianstream.ModelFun {
+				pricing.BillingMode = billing_setting.BillingModeTieredExpr
+				pricing.BillingExpr = rates.SecondsExpr
+				pricing.BillingUsageSchema = bailianASRUsageSchema()
+			} else {
+				pricing.ModelRatio = rates.ModelRatio
+				pricing.CompletionRatio = rates.CompletionRatio
+			}
+			pricingMap = append(pricingMap, pricing)
+			continue
 		}
 		modelPrice, findPrice := ratio_setting.GetModelPrice(model, false)
 		if findPrice {
