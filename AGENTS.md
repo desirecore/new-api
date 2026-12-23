@@ -60,6 +60,13 @@ This is an AI API gateway/proxy built with Go. It aggregates 40+ upstream AI pro
 - Temporary patches should avoid destructive data changes. Prefer additive migrations, backward-compatible reads, dual writes when formats diverge, and feature flags for behavior that may need to be disabled during rollback.
 - When official upstream later merges an equivalent temporary patch, compare it against the patch record, remove only redundant local changes after validation, preserve required customization, and update the patch status in `docs/patches.md`.
 
+### DesireCore gateway releases
+
+- Follow [fork maintenance](docs/fork-maintenance.md) and the version-specific guide in `docs/releases/`. Create an immutable annotated tag per fork policy. The [manual publisher](.github/workflows/desirecore-docker-image-branch.yml) verifies that the tag resolves to the requested source commit. Reuse that commit, version and workflow ref when resuming a partial publication. Investigate conflicting digests before continuing.
+- Check `RIMIAN_REGISTRY_USERNAME` and `RIMIAN_REGISTRY_PASSWORD` in **this repository's** Actions settings. Other repositories can use the same names with independent values. Compare scope, update time, runner and registry endpoint without logging credentials. A successful presence check does not test authentication. For a 401 during registry login, check the authentication endpoint and proxy logs before diagnosing repository write access. Verify read access against a known release digest.
+- Check the native version on each architecture. Verify Cosign signatures for both architecture digests and the multi-platform index in each registry. Check `SHA256SUMS`, `UPGRADE.md` and `release-metadata.json` against the release and deploy the pinned `images.rimian.index` reference. Publishing a Release does not deploy it. Record the current rollback digest and verify fresh backups before a production cutover.
+- For [streaming ASR](docs/channel/bailian-streaming-asr.md), confirm the deployed version and an authenticated WebSocket upgrade. Check pre-start refund and a single metered request in an isolated group before expanding the trial. Match usage and wallet charges to the downstream account ledger.
+
 ### Common Code Quality
 
 - New code should stay direct and readable. Prefer early returns, clear branches, and well-named local variables to deep nesting or layered control flow.
