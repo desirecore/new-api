@@ -335,8 +335,8 @@ func sanitizeAdvancedCustomRequestError(err error, key string, requestURL string
 	return errors.New(message)
 }
 
-func getFetchModelsResponseBody(method string, requestURL string, channel *model.Channel, headers http.Header) ([]byte, error) {
-	response, err := sendFetchModelsRequest(method, requestURL, channel, headers)
+func getFetchModelsResponseBody(origin, requestURL string, channel *model.Channel, headers http.Header, preview bool) ([]byte, error) {
+	response, err := service.SendModelListRequest(context.Background(), origin, requestURL, channel.GetSetting(), headers, preview)
 	if err != nil {
 		return nil, err
 	}
@@ -351,30 +351,11 @@ func readFetchModelsResponse(response *http.Response) ([]byte, error) {
 	return io.ReadAll(response.Body)
 }
 
-// sendFetchModelsRequest sends a model list request through the channel's
-// proxy and TLS setting. The caller closes the response body.
-func sendFetchModelsRequest(method string, requestURL string, channel *model.Channel, headers http.Header) (*http.Response, error) {
-	request, err := http.NewRequest(method, requestURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	for name, values := range headers {
-		for _, value := range values {
-			request.Header.Add(name, value)
-		}
-		if strings.EqualFold(name, "Host") {
-			request.Host = headers.Get(name)
-		}
-	}
-	setting := channel.GetSetting()
-	client, err := service.GetHttpClientWithProxySettings(setting.Proxy, setting)
-	if err != nil {
-		return nil, err
-	}
-	return client.Do(request)
+func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
+	return fetchChannelModelIDs(channel, false)
 }
 
-func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
+func fetchChannelModelIDs(channel *model.Channel, preview bool) ([]string, error) {
 	if channel.Type == constant.ChannelTypeTaskPlugin {
 		plugin, ok := jsplugin.DefaultRegistry.Get(channel.GetSetting().TaskPluginKey)
 		if !ok {
@@ -392,7 +373,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 
 	if channel.Type == constant.ChannelTypeOllama {
 		key := strings.TrimSpace(strings.Split(channel.Key, "\n")[0])
-		models, err := ollama.FetchOllamaModels(baseURL, key)
+		models, err := ollama.FetchOllamaModels(baseURL, key, channel.GetSetting(), preview)
 		if err != nil {
 			return nil, err
 		}
@@ -407,7 +388,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 			return nil, fmt.Errorf("failed to get channel key: %w", apiErr)
 		}
 		key = strings.TrimSpace(key)
-		models, err := gemini.FetchGeminiModels(baseURL, key, channel.GetSetting())
+		models, err := gemini.FetchGeminiModels(baseURL, key, channel.GetSetting(), preview)
 		if err != nil {
 			return nil, err
 		}
@@ -415,7 +396,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 	}
 
 	if constant.IsAdvancedCustomChannel(channel.Type) {
-		return fetchAdvancedCustomUpstreamModelIDs(channel, baseURL)
+		return fetchAdvancedCustomUpstreamModelIDs(channel, baseURL, preview)
 	}
 
 	if channel.Type == constant.ChannelTypeCodex {
@@ -428,7 +409,8 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 		url = fmt.Sprintf("%s/compatible-mode/v1/models", baseURL)
 	case constant.ChannelTypeZhipu_v4:
 		if plan, ok := constant.ChannelSpecialBases[baseURL]; ok && plan.OpenAIBaseURL != "" {
-			url = fmt.Sprintf("%s/models", plan.OpenAIBaseURL)
+			baseURL = plan.OpenAIBaseURL
+			url = fmt.Sprintf("%s/models", baseURL)
 		} else {
 			url = fmt.Sprintf("%s/api/paas/v4/models", baseURL)
 		}
@@ -437,13 +419,15 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 		// {base}/api/v3/...，见 relay/channel/volcengine 的 GetRequestURL），
 		// 不存在 /v1/models 端点。原拼接会导致「获取模型列表」固定 404 失败。
 		if plan, ok := constant.ChannelSpecialBases[baseURL]; ok && plan.OpenAIBaseURL != "" {
-			url = fmt.Sprintf("%s/v1/models", plan.OpenAIBaseURL)
+			baseURL = plan.OpenAIBaseURL
+			url = fmt.Sprintf("%s/v1/models", baseURL)
 		} else {
 			url = fmt.Sprintf("%s/api/v3/models", baseURL)
 		}
 	case constant.ChannelTypeMoonshot:
 		if plan, ok := constant.ChannelSpecialBases[baseURL]; ok && plan.OpenAIBaseURL != "" {
-			url = fmt.Sprintf("%s/models", plan.OpenAIBaseURL)
+			baseURL = plan.OpenAIBaseURL
+			url = fmt.Sprintf("%s/models", baseURL)
 		} else {
 			url = fmt.Sprintf("%s/v1/models", baseURL)
 		}
@@ -462,7 +446,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 		return nil, sanitizeFetchModelsError(err, key)
 	}
 
-	body, err := getFetchModelsResponseBody(http.MethodGet, url, channel, headers)
+	body, err := getFetchModelsResponseBody(baseURL, url, channel, headers, preview)
 	if err != nil {
 		return nil, sanitizeAdvancedCustomRequestError(err, key, url)
 	}
@@ -480,7 +464,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 	return normalizeModelNames(ids), nil
 }
 
-func fetchAdvancedCustomUpstreamModelIDs(channel *model.Channel, baseURL string) ([]string, error) {
+func fetchAdvancedCustomUpstreamModelIDs(channel *model.Channel, baseURL string, preview bool) ([]string, error) {
 	key, _, apiErr := channel.GetNextEnabledKey()
 	if apiErr != nil {
 		return nil, fmt.Errorf("failed to get channel key: %w", apiErr)
@@ -508,7 +492,13 @@ func fetchAdvancedCustomUpstreamModelIDs(channel *model.Channel, baseURL string)
 		return nil, sanitizeFetchModelsError(err, key)
 	}
 
-	body, err := getFetchModelsResponseBody(http.MethodGet, url, channel, headers)
+	// A configured absolute route declares its own origin, independently
+	// of the channel base and before auth or template expansion.
+	route, _ := info.ChannelOtherSettings.AdvancedCustom.ModelListRoute()
+	if path := strings.TrimSpace(route.UpstreamPath); !strings.HasPrefix(path, "/") {
+		baseURL = path
+	}
+	body, err := getFetchModelsResponseBody(baseURL, url, channel, headers, preview)
 	if err != nil {
 		return nil, sanitizeFetchModelsError(err, key)
 	}

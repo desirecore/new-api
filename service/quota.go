@@ -3,6 +3,7 @@ package service
 import (
 	"errors"
 	"fmt"
+	"html"
 	"strings"
 	"time"
 
@@ -560,6 +561,12 @@ func quotaNotifyContent(lang string, notifyType string, prompt string, remaining
 		return i18n.Translate(lang, i18n.MsgNotifyQuotaLowBark, map[string]any{"Prompt": prompt, "Quota": remaining}), []any{prompt, remaining}
 	case dto.NotifyTypeGotify:
 		return i18n.Translate(lang, i18n.MsgNotifyQuotaLowGotify, map[string]any{"Prompt": prompt, "Quota": remaining}), []any{prompt, remaining}
+	case "", dto.NotifyTypeEmail:
+		return i18n.Translate(lang, i18n.MsgNotifyQuotaLowEmail, map[string]any{
+			"Prompt": html.EscapeString(prompt),
+			"Quota":  html.EscapeString(remaining),
+			"Link":   html.EscapeString(PaymentReturnURL("/wallet")),
+		}), nil
 	default:
 		topUpLink := PaymentReturnURL("/wallet")
 		return i18n.Translate(lang, i18n.MsgNotifyQuotaLowEmail, map[string]any{"Prompt": prompt, "Quota": remaining, "Link": topUpLink}), []any{prompt, remaining, topUpLink, topUpLink}

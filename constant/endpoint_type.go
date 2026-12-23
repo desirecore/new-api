@@ -19,6 +19,8 @@ const (
 	EndpointTypeImageGeneration       = types.EndpointTypeImageGeneration
 	EndpointTypeEmbeddings            = types.EndpointTypeEmbeddings
 	EndpointTypeOpenAIVideo           = types.EndpointTypeOpenAIVideo
+	// The gateway handles this binary WebSocket protocol outside relaykit.
+	EndpointTypeBailianASRStream EndpointType = "bailian-asr-stream"
 )
 
 // Model names the distributor assigns to /v1/tools/search and /v1/tools/fetch,

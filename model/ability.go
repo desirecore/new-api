@@ -55,7 +55,9 @@ func IsModelConfiguredForGroups(groups []string, modelName string) (bool, error)
 		names = append(names, normalized)
 	}
 	var ability Ability
-	result := DB.Select("channel_id").Where(map[string]any{"group": groups, "model": names}).Limit(1).Find(&ability)
+	result := DB.Select("channel_id").
+		Where("? IN ? AND model IN ?", clause.Column{Name: "group"}, groups, names).
+		Limit(1).Find(&ability)
 	return result.RowsAffected > 0, result.Error
 }
 

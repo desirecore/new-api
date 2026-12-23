@@ -246,3 +246,21 @@ func TestGapsCheckPluginKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestPluginTokenCacheScope(t *testing.T) {
+	plugin := &jsplugin.LoadedPlugin{}
+	plugin.Meta.Key = "cache-scope"
+	plugin.Meta.Version = "1"
+	config := json.RawMessage(`{"region":"beijing"}`)
+	const origin = "https://example.org"
+	key := pluginTokenKey(plugin, 1, "line-a", config, origin)
+	assert.Equal(t, key, pluginTokenKey(plugin, 1, "line-a", config, origin))
+	assert.NotContains(t, key, "line-a")
+	assert.NotContains(t, key, "beijing")
+	assert.NotEqual(t, key, pluginTokenKey(plugin, 2, "line-a", config, origin))
+	assert.NotEqual(t, key, pluginTokenKey(plugin, 1, "line-b", config, origin))
+	assert.NotEqual(t, key, pluginTokenKey(plugin, 1, "line-a", nil, origin))
+	assert.NotEqual(t, key, pluginTokenKey(plugin, 1, "line-a", config, "https://example.com"))
+	plugin.Meta.Version = "2"
+	assert.NotEqual(t, key, pluginTokenKey(plugin, 1, "line-a", config, origin))
+}

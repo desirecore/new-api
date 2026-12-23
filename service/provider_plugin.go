@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -153,6 +155,16 @@ type PluginCredentialRefresher struct {
 
 var pluginCredentialRefresher = &PluginCredentialRefresher{}
 
+// Refresh coalescing and exchanged tokens are process-local. Use a fresh
+// key per process so cache tags do not persist a stable credential digest.
+var pluginCacheSecret = []byte(rand.Text())
+
+func pluginCacheTag(data []byte) string {
+	mac := hmac.New(sha256.New, pluginCacheSecret)
+	mac.Write(data)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 // RefreshPluginCredential refreshes the credential line a request or the
 // background scan used, at keyIndex of the channel's keys. It returns the line
 // to use from now on: the refreshed one, or the one another node stored
@@ -163,8 +175,8 @@ func RefreshPluginCredential(ctx context.Context, channelID, keyIndex int, line 
 
 // Refresh is RefreshPluginCredential on this refresher's single-flight group.
 func (r *PluginCredentialRefresher) Refresh(ctx context.Context, channelID, keyIndex int, line string) (string, error) {
-	sum := sha256.Sum256([]byte(line))
-	flight := r.group.DoChan(strconv.Itoa(channelID)+":"+hex.EncodeToString(sum[:]), func() (any, error) {
+	tag := pluginCacheTag([]byte(line))
+	flight := r.group.DoChan(strconv.Itoa(channelID)+":"+tag, func() (any, error) {
 		// The call is shared, so no single caller's cancellation ends it.
 		return refreshPluginCredentialLine(channelID, keyIndex, line)
 	})
@@ -311,9 +323,9 @@ type pluginTokenCache struct {
 }
 
 func pluginTokenKey(plugin *jsplugin.LoadedPlugin, channelID int, line string, config json.RawMessage, baseURL string) string {
-	lineSum := sha256.Sum256([]byte(line))
-	configSum := sha256.Sum256(append(append([]byte(baseURL), 0), config...))
-	return strconv.Itoa(channelID) + ":" + plugin.Meta.Key + "@" + plugin.Meta.Version + ":" + hex.EncodeToString(lineSum[:]) + ":" + hex.EncodeToString(configSum[:])
+	lineTag := pluginCacheTag([]byte(line))
+	configTag := pluginCacheTag(append(append([]byte(baseURL), 0), config...))
+	return strconv.Itoa(channelID) + ":" + plugin.Meta.Key + "@" + plugin.Meta.Version + ":" + lineTag + ":" + configTag
 }
 
 // PluginKeyToken returns the exchangeKey token of the static key line of a

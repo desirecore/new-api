@@ -1077,7 +1077,7 @@ func appendHostedHistoryToOpenAIResponses(target *dto.OpenAIResponsesRequest, se
 		}
 		return unsupportedHostedHistoryDiagnostics(types.RelayFormatOpenAIResponses, set.History), nil
 	}
-	merged := make([]map[string]any, 0, len(input)+len(set.History))
+	merged := make([]map[string]any, 0, max(len(input), len(set.History)))
 	inputIndex := 0
 	maxSourceIndex := 0
 	for _, history := range set.History {
@@ -1327,7 +1327,7 @@ func appendHostedHistoryToClaude(target *dto.ClaudeRequest, set Set) ([]types.Co
 		}
 		return unsupportedHostedHistoryDiagnostics(types.RelayFormatClaude, set.History), nil
 	}
-	messages := make([]dto.ClaudeMessage, 0, len(target.Messages)+len(blocksBySourceIndex))
+	messages := make([]dto.ClaudeMessage, 0, max(len(target.Messages), len(blocksBySourceIndex)))
 	messageIndex := 0
 	maxSourceIndex := 0
 	for _, history := range set.History {

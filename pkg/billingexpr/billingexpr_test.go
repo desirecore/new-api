@@ -555,6 +555,9 @@ func TestInvalidateCache(t *testing.T) {
 
 func TestExprHashString_Deterministic(t *testing.T) {
 	h1 := billingexpr.ExprHashString("p * 0.5")
+	if h1 != "0e84aa45192c0ed27b81978dbfdc91425a7bd7f13ee9f3ee2f3ceaa642c0d6ce" {
+		t.Fatalf("incompatible billing snapshot reference %s", h1)
+	}
 	h2 := billingexpr.ExprHashString("p * 0.5")
 	if h1 != h2 {
 		t.Error("hash should be deterministic")

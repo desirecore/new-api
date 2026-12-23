@@ -1346,7 +1346,7 @@ func UpdateChannel(c *gin.Context) {
 				}
 			}
 
-			seen := make(map[string]struct{}, len(existingKeys)+len(newKeys))
+			seen := make(map[string]struct{}, len(existingKeys))
 			for _, key := range existingKeys {
 				normalized := strings.TrimSpace(key)
 				if normalized == "" {
@@ -1736,7 +1736,9 @@ func FetchModels(c *gin.Context) {
 		}
 	}
 
-	models, err := fetchChannelUpstreamModelIDs(channel)
+	// An edit preview can override the saved URL and route even when it
+	// reuses a stored channel ID and key.
+	models, err := fetchChannelModelIDs(channel, true)
 	if err != nil {
 		common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": err.Error()})
 		return

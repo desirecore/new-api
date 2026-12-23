@@ -665,7 +665,7 @@ func TestProviderChannelManagementDatabaseMatrix(t *testing.T) {
 					assert.Equal(t, "renamed", stored.Name)
 				}},
 				{name: "an edit that appends a key", write: func(t *testing.T, channel *model.Channel) {
-					response, raw := callChannelAPI(t, UpdateChannel, http.MethodPut, "/api/channel", fmt.Sprintf(`{"id":%d,"key":"sk-new","key_mode":"append"}`, channel.Id))
+					response, raw := callChannelAPI(t, UpdateChannel, http.MethodPut, "/api/channel", fmt.Sprintf(`{"id":%d,"key":"sk-static\nsk-new\n sk-new ","key_mode":"append"}`, channel.Id))
 					assert.True(t, response.Success, raw)
 				}, rest: []string{"sk-static", "sk-new"}},
 				{name: "a key disabled by hand", write: func(t *testing.T, channel *model.Channel) {

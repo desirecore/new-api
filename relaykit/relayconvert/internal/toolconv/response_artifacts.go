@@ -559,6 +559,7 @@ func mergeResponsesOutput(regular []dto.ResponsesOutput, hosted []positionedResp
 	if len(hosted) == 0 {
 		return regular, nil
 	}
+	merged := make([]dto.ResponsesOutput, 0, max(len(regular), len(hosted)))
 	if len(regular) == len(set.RegularPositions) {
 		byPosition := make(map[int][]dto.ResponsesOutput, len(hosted))
 		for _, item := range hosted {
@@ -568,7 +569,6 @@ func mergeResponsesOutput(regular []dto.ResponsesOutput, hosted []positionedResp
 		for index, position := range set.RegularPositions {
 			regularByPosition[position] = regular[index]
 		}
-		merged := make([]dto.ResponsesOutput, 0, len(regular)+len(hosted))
 		for position := 0; position < set.SourceLength; position++ {
 			merged = append(merged, byPosition[position]...)
 			if output, exists := regularByPosition[position]; exists {
@@ -579,7 +579,6 @@ func mergeResponsesOutput(regular []dto.ResponsesOutput, hosted []positionedResp
 	}
 	before, after, exact := hostedOutsideRegularRange(hostedPositions(hosted), set.RegularPositions)
 	if exact {
-		merged := make([]dto.ResponsesOutput, 0, len(regular)+len(hosted))
 		for _, item := range before {
 			merged = append(merged, hosted[item].output)
 		}
@@ -589,7 +588,6 @@ func mergeResponsesOutput(regular []dto.ResponsesOutput, hosted []positionedResp
 		}
 		return merged, nil
 	}
-	merged := make([]dto.ResponsesOutput, 0, len(regular)+len(hosted))
 	for _, item := range hosted {
 		merged = append(merged, item.output)
 	}
@@ -605,6 +603,7 @@ func mergeClaudeContent(regular []dto.ClaudeMediaMessage, hosted []positionedCla
 	if len(hosted) == 0 {
 		return regular, nil
 	}
+	merged := make([]dto.ClaudeMediaMessage, 0, max(len(regular), len(hosted)))
 	if len(regular) == len(set.RegularPositions) {
 		byPosition := make(map[int][]dto.ClaudeMediaMessage, len(hosted))
 		for _, item := range hosted {
@@ -614,7 +613,6 @@ func mergeClaudeContent(regular []dto.ClaudeMediaMessage, hosted []positionedCla
 		for index, position := range set.RegularPositions {
 			regularByPosition[position] = regular[index]
 		}
-		merged := make([]dto.ClaudeMediaMessage, 0, len(regular)+len(hosted)*2)
 		for position := 0; position < set.SourceLength; position++ {
 			merged = append(merged, byPosition[position]...)
 			if block, exists := regularByPosition[position]; exists {
@@ -625,7 +623,6 @@ func mergeClaudeContent(regular []dto.ClaudeMediaMessage, hosted []positionedCla
 	}
 	before, after, exact := hostedOutsideRegularRange(claudeHostedPositions(hosted), set.RegularPositions)
 	if exact {
-		merged := make([]dto.ClaudeMediaMessage, 0, len(regular)+len(hosted)*2)
 		for _, item := range before {
 			merged = append(merged, hosted[item].blocks...)
 		}
@@ -635,7 +632,6 @@ func mergeClaudeContent(regular []dto.ClaudeMediaMessage, hosted []positionedCla
 		}
 		return merged, nil
 	}
-	merged := make([]dto.ClaudeMediaMessage, 0, len(regular)+len(hosted)*2)
 	for _, item := range hosted {
 		merged = append(merged, item.blocks...)
 	}

@@ -828,12 +828,22 @@ func (releasedAuditLog) TableName() string { return "logs" }
 
 // External tests create a new database per case on a loopback-only disposable
 // instance. They never drop databases or tables supplied through an environment variable.
+// Each initialization opens its own handle, even when the same test
+// reopens the SQLite file. Register every handle before the next startup.
+func closeAuditTestDB(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	connection, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = connection.Close() })
+}
+
 func newAuditTestDatabase(t *testing.T, kind, dsn string) (*gorm.DB, string) {
 	t.Helper()
 	if kind == "sqlite" {
 		path := t.TempDir() + "/audit.db"
 		db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
 		require.NoError(t, err)
+		closeAuditTestDB(t, db)
 		return db, path
 	}
 	require.NotEmpty(t, dsn)
@@ -879,12 +889,7 @@ func newAuditTestDatabase(t *testing.T, kind, dsn string) (*gorm.DB, string) {
 	db, err := gorm.Open(isolated, &gorm.Config{})
 	require.NoError(t, err)
 	t.Logf("isolated database: %s (%s)", name, kind)
-	t.Cleanup(func() {
-		connection, err := db.DB()
-		if err == nil {
-			_ = connection.Close()
-		}
-	})
+	closeAuditTestDB(t, db)
 	return db, newDSN
 }
 
@@ -1076,6 +1081,7 @@ func TestAuditDatabaseMatrix(t *testing.T) {
 					}
 					for range 2 {
 						require.NoError(t, model.InitDB())
+						closeAuditTestDB(t, model.DB)
 						require.NoError(t, model.InitLogDB())
 					}
 					if !upgrade {

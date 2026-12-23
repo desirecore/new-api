@@ -10,6 +10,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 
@@ -37,12 +38,12 @@ func (writer *streamKeepAliveWriter) Unwrap() http.ResponseWriter {
 
 func (writer *streamKeepAliveWriter) Write(data []byte) (int, error) {
 	writer.stop()
-	return writer.ResponseWriter.Write(data)
+	return relaycommon.WriteRelayBytes(writer.ResponseWriter, data)
 }
 
 func (writer *streamKeepAliveWriter) WriteString(data string) (int, error) {
 	writer.stop()
-	return writer.ResponseWriter.WriteString(data)
+	return relaycommon.WriteRelayString(writer.ResponseWriter, data)
 }
 
 func (writer *streamKeepAliveWriter) WriteHeader(status int) {
@@ -203,11 +204,15 @@ func SetEventStreamHeaders(c *gin.Context) {
 	// 设置标志，表示头部已经设置过
 	c.Set("event_stream_headers_set", true)
 
-	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	c.Writer.Header().Set("Cache-Control", "no-cache")
-	c.Writer.Header().Set("Connection", "keep-alive")
-	c.Writer.Header().Set("Transfer-Encoding", "chunked")
-	c.Writer.Header().Set("X-Accel-Buffering", "no")
+	if !c.Writer.Written() {
+		c.Writer.Header().Set("Content-Type", "text/event-stream")
+		c.Writer.Header().Set("Cache-Control", "no-cache")
+		c.Writer.Header().Set("Connection", "keep-alive")
+		c.Writer.Header().Set("Transfer-Encoding", "chunked")
+		c.Writer.Header().Set("X-Accel-Buffering", "no")
+		// Establish the policy before a keepalive can commit the headers.
+		_ = relaycommon.PrepareRelayResponse(c.Writer)
+	}
 	c.Writer = &streamResponseWriter{ResponseWriter: c.Writer}
 }
 

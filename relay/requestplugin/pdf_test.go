@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -268,6 +269,31 @@ func TestCheckPDFObjectStreams(t *testing.T) {
 	previous = writer.table(rows, "")
 	freed := writer.finish(writer.table(map[int]string{6: "0000000000 65535 f"}, fmt.Sprintf("/Prev %d", previous)))
 	assert.Equal(t, uncheckedTooLarge, checkPDF(freed, deadline))
+}
+
+func TestPDFFileOffsets(t *testing.T) {
+	writer := newPDFWriter()
+	writer.object(1, "42")
+	check := pdfCheck{data: writer.Bytes(), entries: map[int64]pdfEntry{}}
+	ref := pdfRef{number: 1}
+	check.entries[1] = pdfEntry{offset: int64(writer.offsets[1])}
+	value, err := check.resolve(ref)
+	require.NoError(t, err)
+	require.Equal(t, int64(42), value)
+
+	// A missing object reads as null, but an invalid section breaks the file.
+	for _, offset := range []int64{-1, int64(len(check.data)), math.MaxInt32 + 1, math.MaxInt64} {
+		check.entries[1] = pdfEntry{offset: offset}
+		_, err := check.section(offset)
+		require.ErrorIs(t, err, errPDFSyntax)
+		value, err := check.resolve(ref)
+		require.NoError(t, err)
+		assert.Nil(t, value)
+		require.NoError(t, check.object(1, offset))
+		extends, err := check.objectStream(1)
+		require.NoError(t, err)
+		assert.Equal(t, int64(-1), extends)
+	}
 }
 
 // A cross-reference stream is decoded as the library decodes it: by the

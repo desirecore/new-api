@@ -1306,7 +1306,7 @@ func resolveHeaderOverrideValueByMapping(context map[string]any, headerName stri
 	}
 
 	wildcardValue, hasWildcard := mapping["*"]
-	resultTokens := make([]string, 0, len(sourceTokens)+len(appendTokens))
+	resultTokens := make([]string, 0, max(len(sourceTokens), len(appendTokens)))
 	for _, token := range sourceTokens {
 		replacementRaw, hasReplacement := mapping[token]
 		if !hasReplacement && hasWildcard && !keepOnlyDeclared {

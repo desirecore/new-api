@@ -1,9 +1,12 @@
 package ollama
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -338,21 +341,19 @@ func ollamaEmbeddingHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *h
 	return usage, nil
 }
 
-func FetchOllamaModels(baseURL, apiKey string) ([]OllamaModel, error) {
-	url := fmt.Sprintf("%s/api/tags", baseURL)
-
-	client := &http.Client{}
-	request, err := http.NewRequest("GET", url, nil)
+func FetchOllamaModels(baseURL, apiKey string, setting dto.ChannelSettings, preview bool) ([]OllamaModel, error) {
+	endpoint, err := url.JoinPath(baseURL, "api/tags")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %v", err)
+		return nil, errors.New("invalid Ollama server address")
 	}
 
 	// Ollama 通常不需要 Bearer token，但为了兼容性保留
+	headers := make(http.Header)
 	if apiKey != "" {
-		request.Header.Set("Authorization", "Bearer "+apiKey)
+		headers.Set("Authorization", "Bearer "+apiKey)
 	}
 
-	response, err := client.Do(request)
+	response, err := service.SendModelListRequest(context.Background(), baseURL, endpoint, setting, headers, preview)
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %v", err)
 	}
