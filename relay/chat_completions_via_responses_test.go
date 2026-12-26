@@ -135,6 +135,63 @@ func TestRecalcQuotaFromRatiosRejectsAllInvalidAdjustedRatios(t *testing.T) {
 	assert.True(t, info.PriceData.HasOtherRatio("duration"))
 }
 
+func TestTextRequestViaResponsesHonorsServiceTierPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		allowed bool
+		remove  bool
+		want    string
+	}{
+		{name: "enabled", allowed: true, want: "ultrafast"},
+		{name: "disabled"},
+		{name: "explicit deletion", allowed: true, remove: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests := make(chan string, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var input dto.OpenAIResponsesRequest
+				if err := common.DecodeJson(r.Body, &input); err != nil || r.URL.Path != "/v1/responses" {
+					http.Error(w, "invalid responses request", http.StatusBadRequest)
+					return
+				}
+				requests <- input.ServiceTier
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"resp_1","object":"response","status":"completed","model":"gpt-test","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`))
+			}))
+			defer server.Close()
+
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{
+				RelayMode:              relayconstant.RelayModeChatCompletions,
+				RelayFormat:            relaytypes.RelayFormatOpenAI,
+				OriginModelName:        "gpt-test",
+				RequestConversionChain: []relaytypes.RelayFormat{relaytypes.RelayFormatOpenAI},
+				ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelType:          constant.ChannelTypeOpenAI,
+					ChannelBaseUrl:       server.URL,
+					UpstreamModelName:    "gpt-test",
+					ChannelOtherSettings: dto.ChannelOtherSettings{AllowServiceTier: tc.allowed},
+				},
+			}
+			if tc.remove {
+				info.ParamOverride = map[string]any{"operations": []any{map[string]any{"mode": "delete", "path": "service_tier"}}}
+			}
+			adaptor := &openaichannel.Adaptor{}
+			adaptor.Init(info)
+			req := &dto.GeneralOpenAIRequest{
+				Model:       "gpt-test",
+				Messages:    []dto.Message{{Role: "user", Content: "hello"}},
+				ServiceTier: json.RawMessage(`"ultrafast"`),
+			}
+			_, apiErr := textRequestViaResponses(c, info, adaptor, req)
+			require.Nil(t, apiErr)
+			require.Len(t, requests, 1)
+			assert.Equal(t, tc.want, <-requests)
+		})
+	}
+}
+
 func TestTextRequestViaResponsesConvertsClaudeDirectly(t *testing.T) {
 	type capturedRequest struct {
 		path string
