@@ -1,12 +1,19 @@
 package router
 
 import (
+	"bytes"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
@@ -15,7 +22,102 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestVideoTrialAccess(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, i18n.Init())
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Task{}))
+	require.NoError(t, model.DB.Create(&model.User{Id: 93, Username: "trial-video-user", Status: common.UserStatusEnabled, Group: "default"}).Error)
+	require.NoError(t, model.DB.Create(&model.Token{UserId: 93, Key: "existingvideo", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{
+		Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled,
+		Models: "private-alias", ModelMapping: common.GetPointer(`{"private-alias":"grok-imagine-video"}`),
+	}).Error)
+	model.InitChannelCache()
+	t.Cleanup(model.InitChannelCache)
+
+	const credential = "test-service-token-never-returned-to-user"
+	var calls atomic.Int32
+	policy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/api/internal/video-access", r.URL.RequestURI())
+		assert.Equal(t, "Bearer "+credential, r.Header.Get("Authorization"))
+		assert.Empty(t, r.Header.Get("Cookie"))
+		assert.Empty(t, r.Header.Get("X-Api-Key"))
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		assert.JSONEq(t, `{"newapiUserId":93}`, string(body))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"allowed":false,"reason":"trial_video_disabled"}`)
+	}))
+	defer policy.Close()
+	t.Setenv("DESIRECORE_VIDEO_POLICY_URL", policy.URL+"/api/internal/video-access")
+	t.Setenv("DESIRECORE_VIDEO_POLICY_TOKEN", credential)
+	t.Setenv("DESIRECORE_VIDEO_MODELS", "vendor-movie, another-video")
+	engine := gin.New()
+	SetVideoRouter(engine)
+	SetTaskPluginProtocolRouter(engine)
+	SetTaskRouter(engine)
+	registerMjRouterGroup(engine.Group("/mj"))
+	engine.POST("/v1/chat/completions", middleware.TokenAuth(), middleware.Distribute())
+	source, err := plugins.Source("xai")
+	require.NoError(t, err)
+	registry := jsplugin.NewRegistry()
+	_, err = registry.RegisterFactory(source, jsplugin.Options{Key: "xai"})
+	require.NoError(t, err)
+	require.NoError(t, registry.SetGenerationPreparer(newPluginGenerationBuilder(engine.Routes(), nil, productionPluginRouteHandlers).prepare))
+	engine.NoRoute((&pluginRouteDispatcher{registry: registry}).dispatch)
+
+	unauthenticated := httptest.NewRecorder()
+	engine.ServeHTTP(unauthenticated, httptest.NewRequest(http.MethodPost, "/v1/videos", nil))
+	require.Equal(t, http.StatusUnauthorized, unauthenticated.Code)
+	require.Zero(t, calls.Load())
+
+	for _, tc := range []struct{ path, body string }{
+		{"/v1/videos", `{"model":"sora-2","prompt":"test"}`},
+		{"/v1/videos", "multipart"},
+		{"/v1/video/generations", `{"model":"custom","prompt":"test"}`},
+		{"/v1/videos/previous/remix", `{}`},
+		{"/mj/submit/video", `{}`},
+		{"/v1/responses", `{"model":"GROK-IMAGINE-VIDEO","input":"test"}`},
+		{"/v1/responses", `{"model":"private-alias","input":"test"}`},
+		{"/v1/tasks/xai", `{"model":"grok-imagine-video","prompt":"test"}`},
+		{"/xai/v1/videos/generations", `{"model":"grok-imagine-video","prompt":"test"}`},
+		{"/v1/chat/completions", `{"model":"vendor-movie"}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			previous := calls.Load()
+			contentType, body := "application/json", tc.body
+			if tc.body == "multipart" {
+				var buffer bytes.Buffer
+				form := multipart.NewWriter(&buffer)
+				require.NoError(t, form.WriteField("model", "sora-2"))
+				require.NoError(t, form.WriteField("prompt", "test"))
+				require.NoError(t, form.Close())
+				contentType, body = form.FormDataContentType(), buffer.String()
+			}
+			request := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(body))
+			request.Header.Set("Content-Type", contentType)
+			request.Header.Set("Accept-Language", "zh-CN")
+			request.Header.Set("Authorization", "Bearer sk-existingvideo")
+			request.Header.Set("Cookie", "ui=ignored")
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, request)
+			require.Equal(t, http.StatusForbidden, recorder.Code, recorder.Body.String())
+			assert.Contains(t, recorder.Body.String(), `"code":"trial_video_disabled"`)
+			assert.Contains(t, recorder.Body.String(), "试用额度不能用于视频生成，其他可用额度不足。")
+			assert.Equal(t, previous+1, calls.Load())
+		})
+	}
+	var tasks int64
+	require.NoError(t, model.DB.Model(&model.Task{}).Count(&tasks).Error)
+	assert.Zero(t, tasks)
+}
+
 func TestGetOpenAIVideoRouteRendersJimengTask(t *testing.T) {
+	// Even a misconfigured policy must not affect fetch and download.
+	t.Setenv("DESIRECORE_VIDEO_POLICY_URL", "invalid")
+	t.Setenv("DESIRECORE_VIDEO_POLICY_TOKEN", "")
 	gin.SetMode(gin.TestMode)
 
 	previousDB := model.DB

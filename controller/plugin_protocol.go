@@ -1244,6 +1244,10 @@ func respondPluginProtocolSubmissionError(c *gin.Context, taskErr *dto.TaskError
 	if taskErr != nil && taskErr.StatusCode >= 400 && taskErr.StatusCode <= 599 {
 		status = taskErr.StatusCode
 	}
+	if taskErr != nil && taskErr.LocalError && service.IsVideoPolicyError(taskErr.Error) {
+		respondPluginProtocolError(c, status, taskErr.Code, taskErr.Message)
+		return
+	}
 	if requestplugin.Stopped(taskErr) {
 		// A request plugin's stop keeps its code and message, as on chat
 		// routes.

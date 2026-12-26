@@ -148,6 +148,36 @@ func TestCheckResponsesWSModelAccessMatchesHTTPTokenLimits(t *testing.T) {
 	}
 }
 
+func TestResponsesWSVideoAccessRechecksBalanceOnEveryCreate(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			_, _ = w.Write([]byte(`{"allowed":true}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"allowed":false,"reason":"trial_video_disabled"}`))
+	}))
+	defer server.Close()
+	t.Setenv("DESIRECORE_VIDEO_POLICY_URL", server.URL)
+	t.Setenv("DESIRECORE_VIDEO_POLICY_TOKEN", strings.Repeat("t", 32))
+	t.Setenv("DESIRECORE_VIDEO_MODELS", "external-video")
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	c.Set("id", 23)
+	common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{Language: "zh-CN"})
+	require.Nil(t, checkResponsesWSModelAccess(c, "external-video"))
+	info := relaycommon.GenRelayInfoResponses(c, &dto.OpenAIResponsesRequest{})
+	require.True(t, info.VideoPolicy)
+	require.Equal(t, 23, info.UserId)
+	denied := checkResponsesWSModelAccess(c, "external-video")
+	require.NotNil(t, denied)
+	assert.Equal(t, http.StatusForbidden, denied.StatusCode)
+	assert.Equal(t, types.ErrorCode("trial_video_disabled"), denied.GetErrorCode())
+	assert.False(t, service.ShouldRetryRelayError(c, denied, 2))
+	assert.EqualValues(t, 2, calls.Load())
+}
+
 func TestSelectResponsesWSChannelAcceptsNativeResponsesChannelTypes(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	database := setupRelayChannelDB(t)

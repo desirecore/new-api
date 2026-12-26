@@ -154,6 +154,9 @@ type RelayInfo struct {
 	SubscriptionPlanTitle string
 	// RequestId is used for idempotent pre-consume/refund
 	RequestId string
+	// VideoPolicy marks a priced video request. Each wallet charge owns one reservation.
+	VideoPolicy        bool
+	VideoReservationID string
 	// SubscriptionAmountTotal / SubscriptionAmountUsedAfterPreConsume are used to compute remaining in logs.
 	SubscriptionAmountTotal               int64
 	SubscriptionAmountUsedAfterPreConsume int64
@@ -638,12 +641,13 @@ func genBaseRelayInfo(c *gin.Context, request dto.Request) *RelayInfo {
 		Request:         request,
 		ReasoningEffort: reasoningEffort,
 
-		RequestId:  reqId,
-		UserId:     common.GetContextKeyInt(c, constant.ContextKeyUserId),
-		UsingGroup: common.GetContextKeyString(c, constant.ContextKeyUsingGroup),
-		UserGroup:  common.GetContextKeyString(c, constant.ContextKeyUserGroup),
-		UserQuota:  common.GetContextKeyInt(c, constant.ContextKeyUserQuota),
-		UserEmail:  common.GetContextKeyString(c, constant.ContextKeyUserEmail),
+		RequestId:   reqId,
+		VideoPolicy: common.GetContextKeyBool(c, constant.ContextKeyVideoPolicy),
+		UserId:      common.GetContextKeyInt(c, constant.ContextKeyUserId),
+		UsingGroup:  common.GetContextKeyString(c, constant.ContextKeyUsingGroup),
+		UserGroup:   common.GetContextKeyString(c, constant.ContextKeyUserGroup),
+		UserQuota:   common.GetContextKeyInt(c, constant.ContextKeyUserQuota),
+		UserEmail:   common.GetContextKeyString(c, constant.ContextKeyUserEmail),
 
 		OriginModelName: originModelName,
 
