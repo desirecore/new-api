@@ -82,6 +82,9 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 		other.SetAdmin("request_plugins", info.RequestPluginSteps)
 	}
 	appendRequestPluginRecord(info, other)
+	if info.VideoReservationID != "" {
+		MarkVideoCharge(other, info.VideoReservationID)
+	}
 	model.RecordConsumeLog(c, info.UserId, model.RecordConsumeLogParams{
 		ChannelId: info.ChannelId,
 		ModelName: info.OriginModelName,
@@ -114,6 +117,11 @@ func resolveTokenKey(ctx context.Context, tokenId int, taskID string) string {
 // taskIsSubscription 判断任务是否通过订阅计费。
 func taskIsSubscription(task *model.Task) bool {
 	return task.PrivateData.BillingSource == BillingSourceSubscription && task.PrivateData.SubscriptionId > 0
+}
+
+func taskUsesVideoWallet(task *model.Task) bool {
+	bc := task.PrivateData.BillingContext
+	return bc != nil && bc.VideoCharge && !taskIsSubscription(task)
 }
 
 // taskAdjustFunding 调整任务的资金来源（钱包或订阅），delta > 0 表示扣费，delta < 0 表示退还。
@@ -161,6 +169,11 @@ func taskBillingOther(task *model.Task) *model.LogOther {
 		other.SetPublic("group_ratio", bc.GroupRatio)
 		if priceData := taskBillingContextPriceData(bc); priceData != nil {
 			for k, v := range priceData.OtherRatios() {
+				// Billing metadata belongs to the gateway, never to a ratio map.
+				switch k {
+				case "video_charge", "video_reservation_id", "wallet_quota_deducted", "billing_source", "subscription_id":
+					continue
+				}
 				if !other.SetPublic(k, v) {
 					common.SysError(common.LogText("task billing other ratio key rejected: %s", k))
 				}
@@ -222,6 +235,13 @@ func appendTaskLogInfo(task *model.Task, other *model.LogOther) {
 	}
 	if task.TaskID != "" {
 		other.SetPublic("task_id", task.TaskID)
+	}
+	// The external wallet ledger treats an unspecified source as a wallet
+	// debit. Preserve the original subscription for all task log types.
+	if taskIsSubscription(task) {
+		other.SetPublic("billing_source", BillingSourceSubscription)
+		other.SetPublic("subscription_id", task.PrivateData.SubscriptionId)
+		other.SetPublic("wallet_quota_deducted", 0)
 	}
 	if task.PrivateData.ResultDiscarded {
 		// The result was delivered inline and the upstream snapshot was not
@@ -287,6 +307,9 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 	other := taskBillingOther(task)
 	other.SetPublic("task_id", task.TaskID)
 	other.SetPublic("reason", reason)
+	if taskUsesVideoWallet(task) {
+		MarkVideoCharge(other, "")
+	}
 	model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
 		UserId:    task.UserId,
 		LogType:   model.LogTypeRefund,
@@ -305,6 +328,46 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 		logger.LogError(ctx, common.LogText("refund succeeded but clearing the task quota failed, task %s: %s", task.TaskID, err.Error()))
 	}
 	return true
+}
+
+// An asynchronous increase generates a separate consumption log. Its hold
+// covers just the difference, independent of the original submission's hold.
+func chargeVideoTaskDifference(ctx context.Context, task *model.Task, delta int) (reservationID string, err error) {
+	if denied := ReserveVideoQuota(ctx, task.UserId, &reservationID, delta, ""); denied != nil {
+		return "", denied
+	}
+	if reservationID == "" {
+		return "", fmt.Errorf("missing video reservation for a persisted video charge")
+	}
+	defer func() {
+		if err != nil {
+			ReleaseVideoQuota(task.UserId, reservationID)
+		}
+	}()
+
+	tokenID := task.PrivateData.TokenId
+	var tokenKey string
+	if tokenID > 0 {
+		token, tokenErr := model.GetTokenByIds(tokenID, task.UserId)
+		if tokenErr != nil {
+			return reservationID, tokenErr
+		}
+		tokenKey = token.Key
+		reserved, tokenErr := model.TryReserveTokenQuota(tokenID, tokenKey, delta, token.UnlimitedQuota)
+		if tokenErr != nil {
+			return reservationID, tokenErr
+		}
+		if !reserved {
+			return reservationID, fmt.Errorf("insufficient token quota")
+		}
+	}
+	wallet := WalletFunding{userId: task.UserId}
+	if err = wallet.PreConsume(delta); err != nil && tokenID > 0 {
+		if rollbackErr := model.IncreaseTokenQuota(tokenID, tokenKey, delta); rollbackErr != nil {
+			logger.LogError(ctx, common.LogText("failed to restore token quota for video task %s, delta=%d: %s", task.TaskID, delta, rollbackErr.Error()))
+		}
+	}
+	return reservationID, err
 }
 
 // RecalculateTaskQuota 通用的异步差额结算。
@@ -332,14 +395,22 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		reason.Error(),
 	))
 
-	// 调整资金来源
-	if err := taskAdjustFunding(task, quotaDelta); err != nil {
-		logger.LogError(ctx, common.LogText("failed to adjust funding for the difference, task %s: %s", task.TaskID, err.Error()))
-		return
+	video := taskUsesVideoWallet(task)
+	var reservationID string
+	if video && quotaDelta > 0 {
+		var err error
+		reservationID, err = chargeVideoTaskDifference(ctx, task, quotaDelta)
+		if err != nil {
+			logger.LogError(ctx, common.LogText("video task %s completed with an uncharged difference of %d quota, retained %d quota for reconciliation: %s", task.TaskID, quotaDelta, preConsumedQuota, err.Error()))
+			return
+		}
+	} else {
+		if err := taskAdjustFunding(task, quotaDelta); err != nil {
+			logger.LogError(ctx, common.LogText("failed to adjust funding for the difference, task %s: %s", task.TaskID, err.Error()))
+			return
+		}
+		taskAdjustTokenQuota(ctx, task, quotaDelta)
 	}
-
-	// 调整令牌额度
-	taskAdjustTokenQuota(ctx, task, quotaDelta)
 
 	task.Quota = actualQuota
 	if err := task.UpdateQuota(); err != nil {
@@ -363,6 +434,9 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 	other.SetPublic("task_id", task.TaskID)
 	other.SetPublic("pre_consumed_quota", preConsumedQuota)
 	other.SetPublic("actual_quota", actualQuota)
+	if video {
+		MarkVideoCharge(other, reservationID)
+	}
 	for _, clamp := range clamps {
 		attachQuotaSaturationToOther(other, clamp)
 	}

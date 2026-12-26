@@ -530,6 +530,10 @@ func RouteTaskPluginEndpoint() gin.HandlerFunc {
 			return
 		}
 
+		// This endpoint can select a channel before Distribute runs.
+		if !admitVideoSubmission(c, request.Model) {
+			return
+		}
 		filter := dto.ChannelFilter{Kind: dto.FilterTaskPluginEndpoint, RequestPath: c.Request.URL.Path}
 		for _, candidate := range endpoint.Candidates {
 			filter.TaskPluginKeys = append(filter.TaskPluginKeys, candidate.Plugin.Meta.Key)

@@ -60,6 +60,20 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 // SettleBilling — 后结算辅助函数
 // ---------------------------------------------------------------------------
 
+// AuthorizeVideoSettlement is for work that the provider has already
+// accepted. If its price increased, collect only the amount actually secured.
+// All counters, task state and consumption logs must use the returned value.
+func AuthorizeVideoSettlement(c *gin.Context, info *relaycommon.RelayInfo, actualQuota int) int {
+	if !info.VideoPolicy || info.BillingSource == BillingSourceSubscription || actualQuota <= info.FinalPreConsumedQuota {
+		return actualQuota
+	}
+	if err := PreConsumeBilling(c, actualQuota, info); err != nil {
+		logger.LogError(c, common.LogText("video work accepted, extra charge requires reconciliation: user=%d request=%s reserved=%d actual=%d code=%s", info.UserId, info.RequestId, info.FinalPreConsumedQuota, actualQuota, err.GetErrorCode()))
+		return info.FinalPreConsumedQuota
+	}
+	return actualQuota
+}
+
 // SettleBilling 执行计费结算。如果 RelayInfo 上有 BillingSession 则通过 session 结算，
 // 否则回退到旧的 PostConsumeQuota 路径（兼容按次计费等场景）。
 func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuota int) error {

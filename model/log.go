@@ -337,11 +337,22 @@ type RecordConsumeLogParams struct {
 	Other            *LogOther         `json:"other"`
 }
 
+// A wallet debit without its ledger event must be reconciled, never
+// automatically released. Record only the identifiers and settled amount.
+func (o *LogOther) reportMissingVideoLog(userID, logType, quota int) {
+	if o == nil || o.public["video_charge"] != true {
+		return
+	}
+	common.SysError(common.LogText("video billing log requires reconciliation (user=%d log_type=%d quota=%d task=%v reservation=%v)",
+		userID, logType, quota, o.public["task_id"], o.public["video_reservation_id"]))
+}
+
 func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams) {
 	// Request plugin report hooks read what the request settled, whether or
 	// not consume logs are kept.
 	common.SetContextKey(c, constant.ContextKeyConsumeLog, &params)
 	if !common.LogConsumeEnabled {
+		params.Other.reportMissingVideoLog(userId, LogTypeConsume, params.Quota)
 		return
 	}
 	logger.LogInfo(c, common.LogText("record consume log: userId=%d, params=%s", userId, common.GetJsonString(params)))
@@ -387,6 +398,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	}
 	err := createLog(log)
 	if err != nil {
+		other.reportMissingVideoLog(userId, LogTypeConsume, params.Quota)
 		logger.LogError(c, common.LogText("failed to record log: %s", err.Error()))
 	}
 	if common.DataExportEnabled {
@@ -429,6 +441,7 @@ type RecordTaskBillingLogParams struct {
 
 func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 	if params.LogType == LogTypeConsume && !common.LogConsumeEnabled {
+		params.Other.reportMissingVideoLog(params.UserId, params.LogType, params.Quota)
 		return
 	}
 	username, _ := GetUsernameById(params.UserId, false)
@@ -456,6 +469,7 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 	}
 	err := createLog(log)
 	if err != nil {
+		other.reportMissingVideoLog(params.UserId, params.LogType, params.Quota)
 		common.SysLog(common.LogText("failed to record task billing log: %s", err.Error()))
 	}
 	if params.LogType == LogTypeConsume && common.DataExportEnabled {

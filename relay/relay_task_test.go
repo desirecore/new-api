@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	kittypes "github.com/QuantumNous/new-api/relaykit/types"
@@ -51,6 +52,196 @@ func setupRelayChannelDB(t *testing.T) *gorm.DB {
 		require.NoError(t, sqlDB.Close())
 	})
 	return database
+}
+
+func setupMidjourneyBilling(t *testing.T, userID, quota int) *gorm.DB {
+	t.Helper()
+	oldRedis, oldBatch := common.RedisEnabled, common.BatchUpdateEnabled
+	oldConsume, oldExport, oldPrices := common.LogConsumeEnabled, common.DataExportEnabled, ratio_setting.ModelPrice2JSONString()
+	t.Cleanup(func() {
+		common.RedisEnabled, common.BatchUpdateEnabled = oldRedis, oldBatch
+		common.LogConsumeEnabled, common.DataExportEnabled = oldConsume, oldExport
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(oldPrices))
+	})
+	common.RedisEnabled, common.BatchUpdateEnabled = false, false
+	common.LogConsumeEnabled, common.DataExportEnabled = true, false
+	require.NoError(t, i18n.Init())
+	service.InitHttpClient()
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"mj_video":0.5,"mj_imagine":0.5,"swap_face":0.5}`))
+	database := setupRelayChannelDB(t)
+	require.NoError(t, database.AutoMigrate(&model.Midjourney{}, &model.User{}, &model.Token{}, &model.Log{}))
+	oldLogDB := model.LOG_DB
+	model.LOG_DB = database
+	t.Cleanup(func() { model.LOG_DB = oldLogDB })
+	require.NoError(t, database.Create(&model.User{Id: userID, Username: "video", Quota: quota}).Error)
+	require.NoError(t, database.Create(&model.Token{Id: 2, UserId: userID, Key: "mj-token", RemainQuota: quota}).Error)
+	require.NoError(t, database.Create(&model.Channel{Id: 3, Name: "mj-video"}).Error)
+	return database
+}
+
+func TestMidjourneyNonVideoRefundIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, body string
+		mode             int
+		submit           func(*gin.Context, *relaycommon.RelayInfo) *dto.MidjourneyResponse
+	}{
+		{"mj_imagine", "/mj/submit/imagine", `{"prompt":"sky"}`, relayconstant.RelayModeMidjourneyImagine, RelayMidjourneySubmit},
+		{"swap_face", "/mj/insight-face/swap", `{"sourceBase64":"YQ==","targetBase64":"Yg=="}`, relayconstant.RelayModeSwapFace, RelaySwapFace},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const userID = 77
+			price := common.QuotaFromFloat(0.5 * common.QuotaPerUnit)
+			database := setupMidjourneyBilling(t, userID, price*2)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(`{"code":1,"result":"mj-image-task"}`))
+			}))
+			defer upstream.Close()
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Set("base_url", upstream.URL)
+			c.Set("channel_id", 3)
+			require.Nil(t, tc.submit(c, &relaycommon.RelayInfo{
+				RelayMode: tc.mode, OriginModelName: tc.name,
+				UserId: userID, UserQuota: price * 2, TokenId: 2, TokenKey: "mj-token", UsingGroup: "default",
+			}))
+			var task model.Midjourney
+			require.NoError(t, database.Where("mj_id = ?", "mj-image-task").First(&task).Error)
+			require.True(t, service.RefundMidjourneyQuota(c.Request.Context(), &task, "generation failed"))
+			var logs []model.Log
+			require.NoError(t, database.Order("id").Find(&logs).Error)
+			require.Len(t, logs, 2)
+			assert.Equal(t, model.LogTypeConsume, logs[0].Type)
+			assert.Equal(t, model.LogTypeRefund, logs[1].Type)
+			for _, log := range logs {
+				var other map[string]any
+				require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+				assert.Equal(t, task.MjId, other["task_id"])
+				assert.NotContains(t, other, "video_charge")
+				assert.NotContains(t, other, "video_reservation_id")
+				assert.Equal(t, price, log.Quota)
+			}
+		})
+	}
+}
+
+func TestMidjourneyVideoReservations(t *testing.T) {
+	price := common.QuotaFromFloat(0.5 * common.QuotaPerUnit)
+	const userID = 77
+	t.Setenv("DESIRECORE_VIDEO_POLICY_TOKEN", strings.Repeat("m", 32))
+
+	for _, tc := range []struct {
+		name, decision, reply     string
+		status                    int
+		billed, spendDuringSubmit bool
+	}{
+		{"insufficient non-trial quota", `{"allowed":false,"reason":"trial_video_disabled"}`, "", http.StatusForbidden, false, false},
+		{"invalid decision", `{}`, "", http.StatusServiceUnavailable, false, false},
+		{"queue full", `{"allowed":true}`, `{"code":23,"description":"queue full"}`, http.StatusOK, false, false},
+		{"concurrent wallet spend", `{"allowed":true}`, `{"code":1,"result":"mj-video-task"}`, http.StatusOK, false, true},
+		{"billed then refunded", `{"allowed":true}`, `{"code":1,"result":"mj-video-task"}`, http.StatusOK, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := setupMidjourneyBilling(t, userID, price*2)
+
+			type request struct {
+				UserID        int    `json:"newapiUserId"`
+				Operation     string `json:"operation"`
+				ReservationID string `json:"reservationId"`
+				Target        int    `json:"targetQuota"`
+			}
+			calls := make(chan request, 4)
+			policy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req request
+				assert.NoError(t, common.DecodeJson(r.Body, &req))
+				calls <- req
+				if req.Operation == "release" {
+					_, _ = w.Write([]byte(`{"allowed":true}`))
+					return
+				}
+				_, _ = w.Write([]byte(tc.decision))
+			}))
+			defer policy.Close()
+			t.Setenv("DESIRECORE_VIDEO_POLICY_URL", policy.URL)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.NotEmpty(t, tc.reply, "a rejected reservation must stop before the upstream request")
+				assert.Len(t, calls, 1)
+				if tc.spendDuringSubmit {
+					assert.NoError(t, model.DecreaseUserQuota(userID, price*2, false))
+				}
+				_, _ = w.Write([]byte(tc.reply))
+			}))
+			defer upstream.Close()
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/mj/submit/video", strings.NewReader(`{}`))
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Set("base_url", upstream.URL)
+			c.Set("channel_id", 3)
+			info := &relaycommon.RelayInfo{
+				RelayMode: relayconstant.RelayModeMidjourneyVideo, OriginModelName: "mj_video", VideoPolicy: true,
+				UserId: userID, UserQuota: price * 2, TokenId: 2, TokenKey: "mj-token", UsingGroup: "default",
+			}
+			require.Nil(t, RelayMidjourneySubmit(c, info))
+			require.Equal(t, tc.status, recorder.Code, recorder.Body.String())
+			require.NotEmpty(t, calls)
+			reservation := <-calls
+			assert.NotEmpty(t, reservation.ReservationID)
+			assert.Equal(t, request{userID, "reserve", reservation.ReservationID, price}, reservation)
+			var logs []model.Log
+			require.NoError(t, database.Order("id").Find(&logs).Error)
+			switch tc.status {
+			case http.StatusForbidden:
+				assert.Contains(t, recorder.Body.String(), "trial_video_disabled")
+			case http.StatusServiceUnavailable:
+				assert.Contains(t, recorder.Body.String(), "video_policy_unavailable")
+			default:
+				assert.JSONEq(t, tc.reply, recorder.Body.String())
+			}
+			if !tc.billed {
+				assert.Empty(t, logs)
+				if tc.status != http.StatusForbidden {
+					require.Len(t, calls, 1)
+					assert.Equal(t, request{userID, "release", reservation.ReservationID, 0}, <-calls)
+				}
+			} else {
+				require.Len(t, logs, 1)
+				require.Equal(t, price, logs[0].Quota)
+				quota, err := model.GetUserQuota(userID, true)
+				require.NoError(t, err)
+				assert.Equal(t, price, quota)
+				var task model.Midjourney
+				require.NoError(t, database.Where("mj_id = ?", "mj-video-task").First(&task).Error)
+				require.True(t, service.RefundMidjourneyQuota(c.Request.Context(), &task, "generation failed"))
+				require.NoError(t, database.Order("id").Find(&logs).Error)
+				require.Len(t, logs, 2)
+				assert.Equal(t, model.LogTypeRefund, logs[1].Type)
+				assert.Equal(t, price, logs[1].Quota)
+				for _, log := range logs {
+					var other map[string]any
+					require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+					assert.Equal(t, true, other["video_charge"])
+					assert.Equal(t, "mj-video-task", other["task_id"])
+					if log.Type == model.LogTypeConsume {
+						assert.Equal(t, reservation.ReservationID, other["video_reservation_id"])
+					} else {
+						assert.NotContains(t, other, "video_reservation_id")
+					}
+				}
+			}
+			assert.Empty(t, calls)
+			quota, err := model.GetUserQuota(userID, true)
+			require.NoError(t, err)
+			if tc.spendDuringSubmit {
+				assert.Zero(t, quota)
+				var task model.Midjourney
+				require.NoError(t, database.First(&task).Error)
+				assert.Zero(t, task.Quota, "a failed wallet debit cannot become a refundable task")
+			} else {
+				assert.Equal(t, price*2, quota)
+			}
+		})
+	}
 }
 
 func TestRealtimeFetchAppliesChannelHeaderOverrides(t *testing.T) {

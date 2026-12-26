@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
@@ -22,6 +23,7 @@ import (
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
@@ -543,8 +545,9 @@ func openTaskDialectDatabase(t *testing.T, models ...any) (*gorm.DB, common.Data
 	return db, dialect
 }
 
-func TestImmediateTaskSettlementDatabase(t *testing.T) {
-	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Channel{}, &model.Task{}, &model.Log{})
+func setupTaskSettlementDatabase(t *testing.T) *gorm.DB {
+	t.Helper()
+	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Token{}, &model.Channel{}, &model.Task{}, &model.Log{})
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
 	oldRedis, oldMemory, oldBatch, oldConsume, oldExport := common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled
@@ -556,6 +559,150 @@ func TestImmediateTaskSettlementDatabase(t *testing.T) {
 		common.SetDatabaseTypes(oldMain, oldLog)
 		common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled = oldRedis, oldMemory, oldBatch, oldConsume, oldExport
 	})
+	return db
+}
+
+func TestVideoWalletTaskTokenRefundFailure(t *testing.T) {
+	db := setupTaskSettlementDatabase(t)
+	require.NoError(t, i18n.Init())
+	user := model.User{Username: "video-token", Quota: 100}
+	require.NoError(t, db.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "wallet-video", RemainQuota: 100, Status: common.TokenStatusEnabled}
+	require.NoError(t, db.Create(&token).Error)
+	ch := model.Channel{Type: constant.ChannelTypeTaskPlugin, Name: "video"}
+	require.NoError(t, db.Create(&ch).Error)
+	policy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		assert.NoError(t, common.DecodeJson(r.Body, &req))
+		assert.Equal(t, "reserve", req["operation"], "a committed wallet charge must not be released")
+		_, _ = w.Write([]byte(`{"allowed":true}`))
+	}))
+	defer policy.Close()
+	t.Setenv("DESIRECORE_VIDEO_POLICY_URL", policy.URL)
+	t.Setenv("DESIRECORE_VIDEO_POLICY_TOKEN", strings.Repeat("t", 32))
+	c := taskSubmissionTestContext()
+	info := taskSubmissionRelayInfo(nil)
+	info.UserId, info.TokenId, info.TokenKey = user.Id, token.Id, token.Key
+	info.LockedChannel = &ch
+	info.VideoPolicy = true
+	info.UserSetting.BillingPreference = "wallet_only"
+	var failedRefund bool
+	outcome, taskErr := executeTaskSubmissionWith(c, info, func(c *gin.Context, info *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		if denied := service.PreConsumeBilling(c, 10, info); denied != nil {
+			return nil, service.TaskErrorFromAPIError(denied)
+		}
+		require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:token-refund-failure", func(tx *gorm.DB) {
+			if tx.Statement.Schema != nil && tx.Statement.Schema.Name == "Token" {
+				failedRefund = true
+				_ = tx.AddError(errors.New("token update unavailable"))
+			}
+		}))
+		return &relay.TaskSubmitResult{Platform: "plugin", UpstreamTaskID: "accepted-video", Quota: 6}, nil
+	})
+	require.True(t, failedRefund)
+	require.Nil(t, taskErr)
+	require.Equal(t, 6, outcome.Result.Quota)
+	info.Billing.Refund(c)
+	require.NoError(t, db.First(&user, user.Id).Error)
+	require.Equal(t, 94, user.Quota)
+	require.NoError(t, db.First(&token, token.Id).Error)
+	require.Equal(t, 90, token.RemainQuota)
+	var stored model.Task
+	require.NoError(t, db.Where("task_id = ?", info.PublicTaskID).First(&stored).Error)
+	require.NotEmpty(t, info.VideoReservationID)
+	require.Equal(t, info.VideoReservationID, stored.PrivateData.BillingContext.VideoReservationID)
+	var logs []model.Log
+	require.NoError(t, db.Where("user_id = ?", user.Id).Find(&logs).Error)
+	require.Len(t, logs, 1)
+	assert.Equal(t, 6, logs[0].Quota)
+	assert.Contains(t, logs[0].Other, info.VideoReservationID)
+}
+
+func TestVideoWalletTaskSettlement(t *testing.T) {
+	db := setupTaskSettlementDatabase(t)
+	require.NoError(t, i18n.Init())
+	user := model.User{Username: "video-wallet", Quota: 1000}
+	require.NoError(t, db.Create(&user).Error)
+	ch := model.Channel{Type: constant.ChannelTypeTaskPlugin, Name: "video"}
+	require.NoError(t, db.Create(&ch).Error)
+	type decision struct {
+		ID     string `json:"reservationId"`
+		Amount int    `json:"targetQuota"`
+	}
+	requests := make(chan decision, 8)
+	policy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req decision
+		assert.NoError(t, common.DecodeJson(r.Body, &req))
+		requests <- req
+		if req.Amount > 100 {
+			_, _ = w.Write([]byte(`{"allowed":false,"reason":"trial_video_disabled"}`))
+		} else {
+			_, _ = w.Write([]byte(`{"allowed":true}`))
+		}
+	}))
+	defer policy.Close()
+	t.Setenv("DESIRECORE_VIDEO_POLICY_URL", policy.URL)
+	t.Setenv("DESIRECORE_VIDEO_POLICY_TOKEN", strings.Repeat("t", 32))
+
+	// The provider already accepted work at 90. Its adjusted price exceeds
+	// eligible funds even though the combined wallet could cover 150.
+	c := taskSubmissionTestContext()
+	info := taskSubmissionRelayInfo(nil)
+	info.UserId = user.Id
+	info.LockedChannel = &ch
+	info.IsPlayground = true
+	info.VideoPolicy = true
+	info.UserSetting.BillingPreference = "wallet_only"
+	outcome, taskErr := executeTaskSubmissionWith(c, info, func(c *gin.Context, info *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		if denied := service.PreConsumeBilling(c, 90, info); denied != nil {
+			return nil, service.TaskErrorFromAPIError(denied)
+		}
+		return &relay.TaskSubmitResult{Platform: "plugin", UpstreamTaskID: "accepted-video", Quota: 150}, nil
+	})
+	require.Nil(t, taskErr)
+	require.Equal(t, 90, outcome.Result.Quota)
+	require.NoError(t, uuid.Validate(info.VideoReservationID))
+	require.Len(t, requests, 2)
+	assert.Equal(t, decision{info.VideoReservationID, 90}, <-requests)
+	assert.Equal(t, decision{info.VideoReservationID, 150}, <-requests)
+	var stored model.Task
+	require.NoError(t, db.Where("task_id = ?", info.PublicTaskID).First(&stored).Error)
+	require.True(t, stored.PrivateData.BillingContext.VideoCharge)
+	assert.Equal(t, 90, stored.Quota)
+	require.NoError(t, db.First(&user, user.Id).Error)
+	assert.Equal(t, 910, user.Quota)
+	assert.Equal(t, 90, user.UsedQuota)
+	var logs []model.Log
+	require.NoError(t, db.Where("user_id = ?", user.Id).Find(&logs).Error)
+	require.Len(t, logs, 1)
+	assert.Equal(t, 90, logs[0].Quota)
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &other))
+	assert.Equal(t, info.VideoReservationID, other["video_reservation_id"])
+	assert.Equal(t, true, other["video_charge"])
+	assert.Equal(t, info.PublicTaskID, other["task_id"])
+
+	// A new unaffordable job is rejected locally, including on native and
+	// host protocol renderers that normally sanitize upstream errors.
+	var nextID string
+	denied := service.ReserveVideoQuota(c.Request.Context(), user.Id, &nextID, 150, "zh-CN")
+	require.NotNil(t, denied)
+	rejected := service.TaskErrorFromAPIError(denied)
+	require.True(t, rejected.NoRetry)
+	require.True(t, rejected.LocalError)
+	for _, render := range []func(*gin.Context, *dto.TaskError){respondTaskSubmissionError, respondPluginProtocolSubmissionError} {
+		recorder := httptest.NewRecorder()
+		rc, _ := gin.CreateTestContext(recorder)
+		rc.Request = c.Request
+		render(rc, rejected)
+		require.Equal(t, http.StatusForbidden, recorder.Code)
+		assert.Contains(t, recorder.Body.String(), `"code":"trial_video_disabled"`)
+		assert.Contains(t, recorder.Body.String(), "试用额度不能用于视频生成，其他可用额度不足。")
+	}
+}
+
+func TestImmediateTaskSettlementDatabase(t *testing.T) {
+	db := setupTaskSettlementDatabase(t)
 
 	const expression = `u("units") == 7 ? tier("missing", u("missing") * 1.0) : u("units") == 8 ? tier("invalid", -1.0) : u("units") > 3 ? tier("bulk", u("units") * 0.01) : tier("small", u("units") * 0.01)`
 	withTieredBillingConfig(t, map[string]string{"document-model": "tiered_expr"}, map[string]string{"document-model": expression})
