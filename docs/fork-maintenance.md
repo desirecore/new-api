@@ -193,3 +193,18 @@ The GitHub Release publishes `UPGRADE.md`, `release-metadata.json`, and `SHA256S
 Use the workflow from the release branch or product branch explicitly; the workflow's source-ref input is distinct from the dispatch ref. Protect the product branch with required backend, frontend, and database checks, and use PRs for later changes. Keep upstream workflows for provenance and compatibility; their tag filters exclude desirecore release tags to prevent duplicate publication.
 
 For the rc.45 release, see its [historical upgrade instructions](releases/v1.0.0-rc.45-desirecore.1.md).
+
+### MiMo ASR seconds
+
+The `MiMoASRBilling` option is absent by default. Only native, non-playground Chat requests for `mimo-v2.5-asr` with unchanged billing identity participate. Keep existing token pricing available for shadow and rollback. Use the actual channel ID and local price per hour, in the currency corresponding to one quota unit. These illustrative IDs must be replaced.
+
+| Scope | Option JSON |
+| --- | --- |
+| Legacy | `{"mode":"off"}` |
+| Legacy charge with admin-only comparison | `{"mode":"shadow","channel_id":1,"price_per_hour":0.5}` |
+| One pilot, shadow for others | `{"mode":"seconds","channel_id":1,"price_per_hour":0.5,"pilot_user_id":2}` |
+| All eligible users | `{"mode":"seconds","channel_id":1,"price_per_hour":0.5,"all_users":true}` |
+
+After each reload, verify [the rollout checks](releases/v1.0.0-rc.52-desirecore.5.md) on fresh requests. The reservation freezes the policy and uses the duration of one inline MP3/WAV rounded up plus one second. The provider can report an additional second near audio frame boundaries. Only a completed response with consistent positive integer `usage.seconds` within that bound settles. Repeated cumulative SSE snapshots count once. Missing or invalid evidence releases the reservation and emits an error. No token fallback applies to a seconds reservation. The final quota is rounded once per request after multiplying seconds, hourly price, group ratio and quota per unit and dividing by 3600.
+
+Preserve the pre-reservation hook, channel retry reset, raw JSON and SSE observation before DTO conversion and exclusive settlement on upstream merges. Shadow results live only under `admin_info.mimo_asr`. Seconds logs retain the original token counts for diagnostics and publish `asr_duration_seconds`, `asr_input_ms`, `asr_price_per_hour` and `asr_billing_unit`. No extra consumption record is generated.
