@@ -1,12 +1,15 @@
 package relay
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/pkg/mimoasr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -50,7 +53,48 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 		logger.LogInfo(c, common.LogText("model %s is free, skipping pre-consume", info.OriginModelName))
 		return nil
 	}
-	return service.PreConsumeBilling(c, priceData.QuotaToPreConsume, info)
+	if info.OriginModelName == mimoasr.Model && info.GetBillingModelName() == mimoasr.Model &&
+		info.RelayFormat == types.RelayFormatOpenAI && info.RelayMode == relayconstant.RelayModeChatCompletions && !info.IsPlayground {
+		if err := prepareMiMoASR(c, info); err != nil {
+			return err
+		}
+	}
+	return service.PreConsumeBilling(c, info.PriceData.QuotaToPreConsume, info)
+}
+
+func prepareMiMoASR(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
+	common.OptionMapRWMutex.RLock()
+	raw := common.OptionMap[mimoasr.Option]
+	common.OptionMapRWMutex.RUnlock()
+	policy, err := mimoasr.ParsePolicy(raw)
+	if err != nil {
+		return types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithSkipRetry())
+	}
+	if policy.Mode == "" {
+		return nil
+	}
+	req, ok := info.Request.(*dto.GeneralOpenAIRequest)
+	if !ok || req == nil {
+		return nil
+	}
+	m, err := mimoasr.Prepare(c.Request.Context(), req, policy, info.UserId, common.QuotaPerUnit, info.PriceData.GroupRatioInfo.GroupRatio)
+	if err != nil {
+		return types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	info.MiMoASR = m
+	if !m.Charge {
+		return nil
+	}
+	if !common.LogConsumeEnabled || info.TieredBillingSnapshot != nil || info.PriceData.UsePrice {
+		return types.NewError(errors.New("conflicting MiMo ASR billing configuration"), types.ErrorCodeModelPriceError, types.ErrOptionWithSkipRetry())
+	}
+	quota, err := m.Quota(m.MaxSeconds)
+	if err != nil {
+		return types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithSkipRetry())
+	}
+	info.ForcePreConsume = true
+	info.PriceData.QuotaToPreConsume = quota
+	return nil
 }
 
 // RefundFailedRequestBilling applies the common final-failure policy after all

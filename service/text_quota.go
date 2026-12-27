@@ -544,6 +544,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	if relayInfo.VideoReservationID != "" {
 		MarkVideoCharge(other, relayInfo.VideoReservationID)
 	}
+	annotateMiMoASRShadow(relayInfo, other, summary.Quota)
 	attachQuotaSaturation(ctx, relayInfo, other)
 
 	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{

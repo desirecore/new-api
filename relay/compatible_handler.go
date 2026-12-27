@@ -49,6 +49,12 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 	}
 
 	includeUsage := true
+	if m := info.MiMoASR; m != nil {
+		ok := m.StartAttempt(info.ChannelId, info.UpstreamModelName, info.PriceData.GroupRatioInfo.GroupRatio)
+		if m.Charge && (!ok || info.Billing == nil || info.ChannelType != constant.ChannelTypeOpenAI) {
+			return types.NewError(fmt.Errorf("invalid MiMo ASR billing route"), types.ErrorCodeModelPriceError, types.ErrOptionWithSkipRetry())
+		}
+	}
 	// 判断用户是否需要返回使用情况
 	if request.StreamOptions != nil {
 		includeUsage = request.StreamOptions.IncludeUsage
@@ -79,6 +85,9 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		!passThroughGlobal &&
 		!info.ChannelSetting.PassThroughBodyEnabled &&
 		service.ShouldChatCompletionsUseResponsesGlobal(info.ChannelId, info.ChannelType, info.OriginModelName) {
+		if info.MiMoASR != nil && info.MiMoASR.Charge {
+			return types.NewError(fmt.Errorf("MiMo ASR seconds require native Chat"), types.ErrorCodeModelPriceError, types.ErrOptionWithSkipRetry())
+		}
 		applySystemPromptIfNeeded(c, info, request)
 		usage, newApiErr := textRequestViaResponses(c, info, adaptor, request)
 		if newApiErr != nil {
@@ -185,6 +194,11 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		return newApiErr
 	}
 
+	if info.MiMoASR != nil && info.MiMoASR.Charge {
+		observed, _ := usage.(*dto.Usage)
+		service.SettleMiMoASR(c, info, observed)
+		return nil
+	}
 	var containAudioTokens = usage.(*dto.Usage).CompletionTokenDetails.AudioTokens > 0 || usage.(*dto.Usage).PromptTokensDetails.AudioTokens > 0
 	var containsAudioRatios = ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
 
