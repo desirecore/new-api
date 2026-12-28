@@ -76,6 +76,7 @@ import { cn } from '@/lib/utils'
 import { AuditDetailFields } from '../../audit/components/audit-detail-fields'
 import type { UsageLog } from '../../data/schema'
 import {
+  cacheWriteTotal,
   parseLogOther,
   getParamOverrideActionLabel,
   parseAuditLine,
@@ -405,7 +406,7 @@ function TokenBreakdown(props: { log: UsageLog; other: LogOtherData }) {
   const promptTokens = log.prompt_tokens || 0
   const completionTokens = log.completion_tokens || 0
   const cacheRead = other.cache_tokens || 0
-  const cacheWrite = other.cache_creation_tokens || 0
+  const cacheWrite = cacheWriteTotal(other)
   const cacheWrite5m = other.cache_creation_tokens_5m || 0
   const cacheWrite1h = other.cache_creation_tokens_1h || 0
   const cacheWrite12h = other.cache_creation_tokens_12h || 0
@@ -447,10 +448,8 @@ function TokenBreakdown(props: { log: UsageLog; other: LogOtherData }) {
   }
 
   if (
-    cacheWrite > 0 &&
-    cacheWrite5m === 0 &&
-    cacheWrite1h === 0 &&
-    cacheWrite12h === 0
+    cacheWrite >
+    cacheWrite5m + cacheWrite1h + cacheWrite30m + cacheWrite12h
   ) {
     rows.push({
       label: t('Cache Write'),

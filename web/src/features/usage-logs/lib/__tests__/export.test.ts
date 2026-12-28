@@ -115,6 +115,20 @@ describe('usage log CSV export', () => {
     ])
   })
 
+  test('partial TTL details never replace or add to the aggregate', async () => {
+    const t = await chineseTranslator()
+    const column = getLogCsvHeader(false, t).indexOf('Cache Write')
+    for (const other of [
+      { cache_write_tokens: 600, cache_creation_tokens_1h: 200 },
+      { cache_creation_tokens: 600, cache_creation_tokens_1h: 200 },
+      { cache_creation_tokens_5m: 400, cache_creation_tokens_1h: 200 },
+      { cache_write_tokens: 600, cache_creation_tokens: 600 },
+    ]) {
+      const log = { ...consumeLog, other: JSON.stringify(other) }
+      expect(getLogCsvRow(log, false, t)[column]).toBe('600')
+    }
+  })
+
   test('cache write cell counts OpenAI 12-hour writes once as part of the total', async () => {
     const t = await chineseTranslator()
     const header = getLogCsvHeader(false, t)
