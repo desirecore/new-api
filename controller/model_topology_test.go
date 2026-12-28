@@ -23,6 +23,9 @@ func TestModelTopologyDatabaseMatrix(t *testing.T) {
 			if dialect.env != "" && os.Getenv(dialect.env) == "" {
 				t.Skip("set " + dialect.env)
 			}
+			t.Run("scoped model pricing", func(t *testing.T) {
+				testInternalModelPricing(t, dialect.kind, os.Getenv(dialect.env))
+			})
 			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
 			old := ratio_setting.GroupRatio2JSONString()
 			t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(old)) })

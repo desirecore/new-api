@@ -485,6 +485,95 @@ func TestModelPricingConversionDatabaseMatrix(t *testing.T) {
 	}
 }
 
+func testInternalModelPricing(t *testing.T, kind, dsn string) {
+	modelManagementDB(t, kind, dsn)
+	const mode = "billing_setting.billing_mode"
+	const expr = "billing_setting.billing_expr"
+	const token = "Bearer 0123456789abcdef0123456789abcdef"
+	const url = "/api/internal/model_pricing"
+	snapshot, err := model.GetModelPricingSnapshot([]string{"scope-a", "scope-b", "hidden", "legacy"})
+	require.NoError(t, err)
+	pricing := model.PricingValues{mode: "tiered_expr", expr: "p * 5", "ModelRatio": float64(5)}
+	var seed []model.ModelPricingChange
+	for _, entry := range snapshot.Entries {
+		configured := pricing
+		if entry.ModelName == "legacy" {
+			configured = model.PricingValues{"ModelRatio": float64(10)}
+		}
+		seed = append(seed, model.ModelPricingChange{ModelName: entry.ModelName, ExpectedVersion: entry.Version, Pricing: configured})
+	}
+	require.NoError(t, model.UpdateModelPricing(seed))
+	peer := "127.0.0.1:3001"
+	do := func(method, path, bearer string, body any) *httptest.ResponseRecorder {
+		raw, err := common.Marshal(body)
+		require.NoError(t, err)
+		res := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(res)
+		c.Request = httptest.NewRequest(method, path, bytes.NewReader(raw))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Request.RemoteAddr = peer
+		c.Request.Header.Set("X-Forwarded-For", "127.0.0.1")
+		c.Request.Header.Set("X-Real-IP", "::1")
+		c.Request.Header.Set("Authorization", bearer)
+		c.Set("role", common.RoleRootUser)
+		InternalModelPricing(c)
+		return res
+	}
+	t.Setenv("DESIRECORE_MODEL_PRICING_TOKEN", strings.TrimPrefix(token, "Bearer "))
+	t.Setenv("DESIRECORE_MODEL_PRICING_MODELS", "scope-a,scope-b,legacy")
+	t.Setenv("DESIRECORE_MODEL_PRICING_EXPIRES_AT", "")
+	assert.Equal(t, 404, do("GET", url, token, nil).Code)
+	t.Setenv("DESIRECORE_MODEL_PRICING_EXPIRES_AT", "2000-01-01T00:00:00Z")
+	assert.Equal(t, 404, do("GET", url, token, nil).Code)
+	t.Setenv("DESIRECORE_MODEL_PRICING_EXPIRES_AT", "2099-01-01T00:00:00Z")
+	t.Setenv("DESIRECORE_MODEL_PRICING_MODELS", "*")
+	assert.Equal(t, 404, do("GET", url, token, nil).Code)
+	t.Setenv("DESIRECORE_MODEL_PRICING_MODELS", "scope-a,scope-b,legacy")
+	for _, peer = range []string{"192.0.2.12:1234", "10.0.0.4:443", "[2001:db8::1]:5000", "localhost:3000", "127.0.0.1", ""} {
+		assert.Equal(t, 404, do("GET", url, token, nil).Code, peer)
+		assert.Equal(t, 404, do("PATCH", url, token, nil).Code, peer)
+	}
+	peer = "[::1]:3001"
+	assert.Equal(t, 200, do("GET", url, token, nil).Code)
+	peer = "127.0.0.1:3001"
+	assert.Equal(t, 401, do("GET", url, "", nil).Code)
+	assert.Equal(t, 401, do("GET", url, token+"x", nil).Code)
+	assert.Equal(t, 401, do("PATCH", url, token[:len(token)-1]+"x", nil).Code)
+	assert.Equal(t, 403, do("GET", url+"?model=scope-a&model=hidden", token, nil).Code)
+	read := do("GET", url, token, nil)
+	require.Equal(t, 200, read.Code)
+	var result struct{ Data model.ModelPricingSnapshot }
+	require.NoError(t, common.Unmarshal(read.Body.Bytes(), &result))
+	require.Len(t, result.Data.Entries, 2)
+	assert.Equal(t, "scope-a", result.Data.Entries[0].ModelName)
+	assert.NotContains(t, read.Body.String(), "options")
+	assert.NotContains(t, read.Body.String(), "hidden")
+	assert.NotContains(t, read.Body.String(), "ModelRatio")
+	version := result.Data.Entries[0].Version
+	patch := func(changes ...model.ModelPricingChange) int {
+		return do("PATCH", url, token, gin.H{"changes": changes}).Code
+	}
+	update := model.ModelPricingChange{ModelName: "scope-a", ExpectedVersion: version, Pricing: model.PricingValues{mode: "tiered_expr", expr: "p * 8"}}
+	for _, bad := range []model.ModelPricingChange{
+		{ModelName: "hidden", ExpectedVersion: version, Pricing: update.Pricing},
+		{ModelName: "legacy", ExpectedVersion: version, Pricing: update.Pricing},
+		{ModelName: "scope-a", ExpectedVersion: version, Reset: true},
+		{ModelName: "scope-a", ExpectedVersion: version, Pricing: model.PricingValues{expr: "p*8", "ModelRatio": float64(1)}},
+		{ModelName: "scope-a", ExpectedVersion: version, Pricing: model.PricingValues{expr: "p*8", mode: "ratio"}},
+	} {
+		assert.Equal(t, 403, patch(bad))
+	}
+	assert.Equal(t, 400, patch(model.ModelPricingChange{ModelName: "scope-a", ExpectedVersion: version, Pricing: model.PricingValues{expr: "("}}))
+	assert.Equal(t, 409, patch(update, model.ModelPricingChange{ModelName: "scope-b", ExpectedVersion: "stale", Pricing: update.Pricing}))
+	require.Equal(t, 200, patch(update))
+	assert.Equal(t, 409, patch(update))
+	after, err := model.GetModelPricingSnapshot([]string{"scope-a", "scope-b"})
+	require.NoError(t, err)
+	assert.Equal(t, float64(5), after.Entries[0].Configured["ModelRatio"])
+	assert.Equal(t, update.Pricing[expr], after.Entries[0].Configured[expr])
+	assert.Equal(t, pricing, after.Entries[1].Configured)
+}
+
 func TestModelManagementDatabaseMatrix(t *testing.T) {
 	_, err := jsplugin.DefaultRegistry.Register(`
 export const meta = {apiVersion: 1, key: "model-management-task", name: "Management task fixture", version: "1.0.0", author: {name: "Test"}, models: ["matrix-task"], fetchMode: "per_task", usageSchema: {seconds: {type: "number", unit: "second"}}};

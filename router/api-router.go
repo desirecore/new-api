@@ -18,6 +18,11 @@ func SetApiRouter(router *gin.Engine) {
 	apiRouter := router.Group("/api")
 	apiRouter.Use(middleware.RouteTag("api"))
 	apiRouter.Use(gzip.Gzip(gzip.DefaultCompression))
+	// Authenticate the pricing publisher independently of dashboard credentials.
+	pricing := apiRouter.Group("/internal/model_pricing", middleware.DisableCache(), middleware.GlobalAPIRateLimit())
+	pricing.GET("", controller.InternalModelPricing)
+	pricing.PATCH("", controller.InternalModelPricing)
+
 	apiRouter.Use(middleware.AccessTokenAudit())
 	apiRouter.Use(middleware.BodyStorageCleanup()) // 清理请求体存储
 	apiRouter.Use(middleware.GlobalAPIRateLimit())
