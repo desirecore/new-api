@@ -60,6 +60,7 @@ import {
   decodeBillingExprB64,
   getTieredBillingSummary,
   hasAnyCacheTokens,
+  cacheWriteTotal,
   parseLogOther,
   isViolationFeeLog,
   logTokenName,
@@ -745,12 +746,7 @@ export function useCommonLogsColumns(
           }
 
           const cacheReadTokens = other?.cache_tokens || 0
-          const cacheWrite5m = other?.cache_creation_tokens_5m || 0
-          const cacheWrite1h = other?.cache_creation_tokens_1h || 0
-          const hasSplitCache = cacheWrite5m > 0 || cacheWrite1h > 0
-          const cacheWriteTokens = hasSplitCache
-            ? cacheWrite5m + cacheWrite1h
-            : other?.cache_creation_tokens || 0
+          const cacheWriteTokens = cacheWriteTotal(other)
 
           return (
             <div className='flex flex-col gap-0.5'>
