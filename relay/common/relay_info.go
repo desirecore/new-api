@@ -195,6 +195,7 @@ type RelayInfo struct {
 	MiMoASR               *mimoasr.Meter
 	BillingRequestInput   *billingexpr.RequestInput
 	BillingImageCount     *int
+	BillingImagePixels    int64
 	// ImageRequestCount is the effective quantity sent on the current attempt;
 	// ImageQuotaBeforeGroup is the frozen legacy estimate before request ratios.
 	ImageRequestCount     int

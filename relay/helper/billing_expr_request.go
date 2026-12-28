@@ -62,6 +62,13 @@ func ResolveImageBillingRequestInput(c *gin.Context, info *relaycommon.RelayInfo
 		return input, err
 	}
 	body := map[string]any{"model": request.Model, "n": count, "size": request.Size, "quality": request.Quality}
+	var area string
+	if raw := request.Extra["area"]; len(raw) > 0 && common.Unmarshal(raw, &area) == nil {
+		switch area {
+		case "1K", "2K", "4K":
+			body["area"] = area
+		}
+	}
 	if request.BillingParameters != nil {
 		body["parameters"] = request.BillingParameters
 	}

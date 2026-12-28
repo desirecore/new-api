@@ -34,7 +34,7 @@ Powered by [expr-lang/expr](https://github.com/expr-lang/expr). Expressions are 
 | `len` | 输入上下文总长度（**条件判断用**）。不受自动排除影响，始终反映完整输入长度。非 Claude：等于原始 `prompt_tokens`；Claude：等于文本输入 + 缓存读取 + 缓存创建 |
 | `cr` | 缓存命中（读取）token 数 |
 | `cc` | 缓存创建 token 数（Claude 5分钟 TTL / OpenAI 30分钟 TTL / 通用） |
-| `cc1h` | 缓存创建 token 数 — 1小时 TTL（Claude 专用） |
+| `cc1h` | 缓存创建 token 数 — 1小时 TTL（Claude 和返回明确 1 小时写入量的兼容接口） |
 | `cc12h` | 缓存创建 token 数 — 12小时 TTL（OpenAI 专用） |
 | `img` | 图片输入 token 数 |
 | `img_cr` | 图片缓存读取 token 数；只有表达式显式引用且上游提供有效缓存模态明细时才单独拆分 |
@@ -146,7 +146,20 @@ OpenAI 已于 2026-05-12 下线 DALL·E 2/3；其校验、默认值和倍率保�
 仅用于历史配置及兼容上游。转换从 DTO 的旧计费逻辑获取倍率，不维护第二份价格表。
 图片 token 定价不额外乘数量。所有金额和倍率固化在表达式中，不再叠加旧 OtherRatios。
 
-### Image Quantity
+### Compatible cache writes
+
+OpenAI 兼容的 Chat 和 Responses 可在总写入量中报告 1 小时明细。
+引用 `cc1h` 时只拆出有依据的部分，其余归 `cc`。缺少或冲突的拆分沿用原总量，
+不从请求 TTL 推断。未引用 `cc1h` 的兼容接口表达式沿用原价。
+`cache_write_tokens` 是总量。`cache_creation_tokens_1h` 和 `cache_creation_tokens_12h` 是其中的子集。
+百炼千问 3.8 的显式、隐式命中按请求互斥。`cr` 始终只计一次，表达式可按实际创建量或结构化
+缓存控制标记选择读取档。只返回合计的接口不推断分段比例。独立存储账单按占用时长计费，推理不推算存储量。
+
+### Image Quantity and Delivery Size
+
+`image_pixels` 是 OpenAI 兼容图像响应中已交付单图的像素数，多张成功时取最小值。
+预扣、响应缺少可核验的尺寸或交付不完整时取 0，表达式应指定回退档。
+此变量和日志字段均不改变图片计数。适用于按交付分辨率对整单 token 费用打折的规则。
 
 `image_count` 是独立于 token 的计费数量。省略上下文时默认 1；提供的数量必须是 1 到
 `dto.MaxImageN`（128）的整数。固定价格语法允许它作为乘数，仍禁止用 token 乘固定价格。

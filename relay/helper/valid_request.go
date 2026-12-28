@@ -229,8 +229,12 @@ func GetAndValidOpenAIImageRequest(c *gin.Context, relayMode int) (*dto.ImageReq
 			}
 			imageRequest.Quality = formData.Get("quality")
 			imageRequest.Size = formData.Get("size")
+			imageRequest.Extra = make(map[string]json.RawMessage)
 			if parameters := formData.Get("parameters"); parameters != "" {
-				imageRequest.Extra = map[string]json.RawMessage{"parameters": json.RawMessage(parameters)}
+				imageRequest.Extra["parameters"] = json.RawMessage(parameters)
+			}
+			if area := formData.Get("area"); area != "" {
+				imageRequest.Extra["area"], _ = common.Marshal(area)
 			}
 			if streamValue := strings.TrimSpace(formData.Get("stream")); streamValue != "" {
 				stream, err := strconv.ParseBool(streamValue)

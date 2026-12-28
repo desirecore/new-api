@@ -52,7 +52,7 @@ func MergeUsageNonZero(current *Usage, incoming *Usage) *Usage {
 			details.TextTokens > 0 ||
 			details.AudioTokens > 0 ||
 			details.ImageTokens > 0 || details.CachedTokensDetails != nil ||
-			details.CacheWriteTokensDetails != nil {
+			details.CacheWriteTokensDetails != nil || details.CacheCreation != nil {
 			if current.InputTokensDetails == nil {
 				current.InputTokensDetails = &InputTokenDetails{}
 			}
@@ -328,12 +328,21 @@ func mergeInputTokenDetails(current *InputTokenDetails, incoming InputTokenDetai
 	if incoming.CacheCreationInputTokens > 0 {
 		current.CacheCreationInputTokens = incoming.CacheCreationInputTokens
 	}
+	if incoming.CacheCreation != nil {
+		// A replacement split can explicitly correct an earlier 1h count to zero.
+		creation := *incoming.CacheCreation
+		current.CacheCreation = &creation
+	}
 	if incoming.CacheWriteTokensDetails != nil {
-		// A detached copy; like the scalar counts, a later zero keeps the
-		// earlier value.
+		// Detach the merged snapshot from both input objects.
 		var merged CacheWriteTokenDetails
 		if current.CacheWriteTokensDetails != nil {
 			merged = *current.CacheWriteTokensDetails
+		}
+		// A 5m/1h split is a single snapshot, like cache_creation above.
+		if incoming.CacheWriteTokensDetails.TTL5mTokens != 0 || incoming.CacheWriteTokensDetails.TTL1hTokens != 0 {
+			merged.TTL5mTokens = incoming.CacheWriteTokensDetails.TTL5mTokens
+			merged.TTL1hTokens = incoming.CacheWriteTokensDetails.TTL1hTokens
 		}
 		if incoming.CacheWriteTokensDetails.TTL30mTokens > 0 {
 			merged.TTL30mTokens = incoming.CacheWriteTokensDetails.TTL30mTokens

@@ -12,7 +12,8 @@ type RequestInput struct {
 	Usage   map[string]any
 	// ImageCount is a validated billing quantity, separate from the frozen
 	// request's n. Settlement can replace it with the actual returned count.
-	ImageCount *int
+	ImageCount  *int
+	ImagePixels int64 // Smallest delivered image, or zero while reserving or where unknown.
 }
 
 // TokenParams holds all token dimensions passed into an Expr evaluation.
@@ -24,7 +25,7 @@ type TokenParams struct {
 	Len   float64 // total input context length for tier conditions (non-Claude: raw prompt_tokens; Claude: text + cache read + cache creation)
 	CR    float64 // cache read (hit) tokens
 	CC    float64 // cache creation tokens (5-min TTL for Claude, 30-min TTL for OpenAI, generic for others)
-	CC1h  float64 // cache creation tokens — 1-hour TTL (Claude only)
+	CC1h  float64 // cache creation tokens — 1-hour TTL (Anthropic or compatible upstream with measured 1h usage)
 	CC12h float64 // cache creation tokens — 12-hour TTL (OpenAI only)
 	Img   float64 // image input tokens
 	ImgCR float64 // image cache read tokens, separated only when explicitly priced

@@ -331,7 +331,7 @@ func TestInputTokenDetailsCacheCreationInputTokens(t *testing.T) {
 			total: 0,
 		},
 		{
-			name:  "undocumented creation object ignored",
+			name:  "breakdown alone does not create billable writes",
 			raw:   `{"cached_tokens":1200,"cache_creation":{"ephemeral_5m_input_tokens":300}}`,
 			total: 0,
 		},
@@ -360,8 +360,7 @@ func TestInputTokenDetailsCacheCreationInputTokens(t *testing.T) {
 	require.NoError(t, err)
 	body := string(encoded)
 	assert.Contains(t, body, `"cache_creation_input_tokens":300`)
-	assert.NotContains(t, body, `"cache_creation":`)
-	assert.NotContains(t, body, "ephemeral_5m_input_tokens")
+	assert.Contains(t, body, `"cache_creation":{"ephemeral_5m_input_tokens":300}`)
 	assert.NotContains(t, body, "cache_write_tokens")
 	assert.NotContains(t, body, "cached_creation_tokens")
 	assert.Contains(t, body, `"cached_tokens":1200`)
@@ -379,6 +378,54 @@ func TestInputTokenDetailsCacheCreationInputTokens(t *testing.T) {
 	assert.NotContains(t, absent, "cached_creation_tokens")
 }
 
+func TestOpenAICompatibleCacheWriteTTL(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, details string
+		want          int
+	}{
+		{"mixed chat", `"cache_creation":{"ephemeral_5m_input_tokens":720,"ephemeral_1h_input_tokens":280}`, 280},
+		{"partial responses", `"cache_write_tokens_details":{"ttl_1h_tokens":1000}`, 1000},
+		{"duplicate aliases", `"cache_creation":{"ephemeral_1h_input_tokens":600},"cache_write_tokens_details":{"ttl_1h_tokens":600}`, 600},
+		{"conflicting aliases", `"cache_creation":{"ephemeral_1h_input_tokens":600},"cache_write_tokens_details":{"ttl_1h_tokens":400}`, 0},
+		{"other lifetime", `"cache_write_tokens_details":{"ttl_12h_tokens":400,"ttl_1h_tokens":600}`, 0},
+		{"negative", `"cache_creation":{"ephemeral_5m_input_tokens":-500,"ephemeral_1h_input_tokens":1500}`, 0},
+		{"oversized", `"cache_write_tokens_details":{"ttl_5m_tokens":1,"ttl_1h_tokens":2147483647}`, 0},
+		{"unreported", `"cached_tokens":80`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var details InputTokenDetails
+			require.NoError(t, kitutil.Unmarshal([]byte(`{"cache_creation_input_tokens":1000,"cache_write_tokens":1000,`+tc.details+`}`), &details))
+			assert.Equal(t, 1000, details.CacheCreationTokensTotal())
+			assert.Equal(t, tc.want, details.CacheWrite1hTokens())
+		})
+	}
+}
+
+func TestCacheWriteTTLSurvivesStreamAndBillingSnapshot(t *testing.T) {
+	t.Parallel()
+	var chat, responses Usage
+	require.NoError(t, kitutil.Unmarshal([]byte(`{"prompt_tokens":2304,"prompt_tokens_details":{"cache_creation_input_tokens":2048,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":2048}}}`), &chat))
+	billing := NewOpenAIChatBillingUsage(&chat)
+	require.NotNil(t, billing)
+	merged := MergeUsageNonZero(nil, &chat)
+	chat.PromptTokensDetails.CacheCreation.Ephemeral1hInputTokens = 0
+	canonical, ok := billing.CanonicalUsage()
+	require.True(t, ok)
+	assert.Equal(t, 2048, canonical.PromptTokensDetails.CacheWrite1hTokens())
+	assert.Equal(t, 2048, merged.PromptTokensDetails.CacheWrite1hTokens())
+	correction := &Usage{PromptTokensDetails: InputTokenDetails{CacheCreation: &ClaudeCacheCreationUsage{Ephemeral5mInputTokens: 2048}}}
+	assert.Zero(t, MergeUsageNonZero(merged, correction).PromptTokensDetails.CacheWrite1hTokens())
+
+	require.NoError(t, kitutil.Unmarshal([]byte(`{"input_tokens":4498,"input_tokens_details":{"cache_write_tokens":4488,"cache_write_tokens_details":{"ttl_5m_tokens":4000,"ttl_1h_tokens":488}}}`), &responses))
+	merged = MergeUsageNonZero(nil, &responses)
+	responses.InputTokensDetails.CacheWriteTokensDetails.TTL1hTokens = 0
+	canonical, ok = NewOpenAIResponsesBillingUsage(merged).CanonicalUsage()
+	require.True(t, ok)
+	assert.Equal(t, 4488, canonical.PromptTokensDetails.CacheCreationTokensTotal())
+	assert.Equal(t, 488, canonical.PromptTokensDetails.CacheWrite1hTokens())
+}
+
 func TestCacheCreationInputTokensRoundTrip(t *testing.T) {
 	t.Parallel()
 
@@ -392,6 +439,10 @@ func TestCacheCreationInputTokensRoundTrip(t *testing.T) {
 	assert.Equal(t, 300, again.PromptTokensDetails.CacheCreationTokensTotal())
 	assert.Zero(t, again.ClaudeCacheCreation5mTokens)
 	assert.Zero(t, again.ClaudeCacheCreation1hTokens)
+
+	// An isolated stream fragment can carry the write total before its TTL.
+	assert.NotNil(t, NewOpenAIChatBillingUsage(&Usage{PromptTokensDetails: InputTokenDetails{CacheCreationInputTokens: 300}}))
+	assert.NotNil(t, NewOpenAIResponsesBillingUsage(&Usage{InputTokensDetails: &InputTokenDetails{CacheCreationInputTokens: 300}}))
 }
 
 func TestMergeUsageNonZeroCacheCreationInputTokensReplacesWithoutAdding(t *testing.T) {

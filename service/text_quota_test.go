@@ -974,6 +974,30 @@ func TestPostTextConsumeQuotaBillsOpenAI12hCacheWrites(t *testing.T) {
 	}
 }
 
+func TestCompatibleCacheWriteLoggedOnce(t *testing.T) {
+	truncate(t)
+	const userID, channelID = 64, 64
+	seedUser(t, userID, 1000000)
+	seedChannel(t, channelID)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+	info := makeRelayInfo(`tier("standard", p*10+cc*12.5+cc1h*20)`, 1, 1000, 0)
+	info.UserId, info.OriginModelName, info.UsingGroup, info.StartTime = userID, "compatible", "default", time.Now()
+	info.ChannelMeta = &relaycommon.ChannelMeta{ChannelId: channelID}
+	info.PriceData.GroupRatioInfo.GroupRatio = 1
+	usage := &dto.Usage{PromptTokens: 1000, TotalTokens: 1000, PromptTokensDetails: dto.InputTokenDetails{
+		CacheWriteTokens: 600, CacheWriteTokensDetails: &dto.CacheWriteTokenDetails{TTL1hTokens: 200},
+	}}
+	PostTextConsumeQuota(ctx, info, usage, nil)
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, 6500, log.Quota)
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.Equal(t, 600.0, other["cache_write_tokens"])
+	assert.Equal(t, 200.0, other["cache_creation_tokens_1h"])
+}
+
 func TestCalculateTextQuotaSummarySeparatesOpenRouterCacheReadFromPromptBilling(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()

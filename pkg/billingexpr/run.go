@@ -68,19 +68,20 @@ func runProgram(prog *vm.Program, requestRules []RequestRuleTrace, usedVars map[
 	}
 
 	env := map[string]any{
-		"image_count": float64(imageCount),
-		"p":           params.P,
-		"c":           params.C,
-		"len":         params.Len,
-		"cr":          params.CR,
-		"cc":          params.CC,
-		"cc1h":        params.CC1h,
-		"cc12h":       params.CC12h,
-		"img":         params.Img,
-		"img_cr":      params.ImgCR,
-		"img_o":       params.ImgO,
-		"ai":          params.AI,
-		"ao":          params.AO,
+		"image_count":  float64(imageCount),
+		"image_pixels": float64(request.ImagePixels),
+		"p":            params.P,
+		"c":            params.C,
+		"len":          params.Len,
+		"cr":           params.CR,
+		"cc":           params.CC,
+		"cc1h":         params.CC1h,
+		"cc12h":        params.CC12h,
+		"img":          params.Img,
+		"img_cr":       params.ImgCR,
+		"img_o":        params.ImgO,
+		"ai":           params.AI,
+		"ao":           params.AO,
 		"tier": func(name string, value float64) float64 {
 			trace.MatchedTier = name
 			trace.Cost = value

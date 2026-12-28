@@ -26,6 +26,11 @@ func UsageFromOpenAI(usage *dto.Usage) *dto.ClaudeUsage {
 		usage.ClaudeCacheCreation1hTokens,
 	)
 	cacheCreationTokens := usage.PromptTokensDetails.CacheCreationTokensTotal()
+	if written1h := usage.PromptTokensDetails.CacheWrite1hTokens(); written1h > 0 {
+		// OpenAI-compatible TTL details partition the same aggregate even
+		// when it is reported under both cache write aliases.
+		cacheCreation5m, cacheCreation1h = cacheCreationTokens-written1h, written1h
+	}
 	inputTokens := usage.PromptTokens
 	if usage.UsageSemantic != dto.BillingUsageSemanticAnthropic {
 		// OpenAI-style prompt/input totals include cache reads and writes, while
