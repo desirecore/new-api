@@ -18,6 +18,8 @@ import (
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -214,6 +216,11 @@ func mockDCJevRequests(t *testing.T, statuses []int) {
 
 func TestDCJevNativeFailover(t *testing.T) {
 	db := setupDCJev(t)
+	// Relay emits process-wide hot buckets that outlive the test database.
+	metrics := config.GlobalConfig.Get("perf_metrics_setting").(*perf_metrics_setting.PerfMetricsSetting)
+	enabled := metrics.Enabled
+	t.Cleanup(func() { metrics.Enabled = enabled })
+	metrics.Enabled = false
 	for _, original := range []string{"jev-preview", "Kev-4b"} {
 		t.Run("legacy_"+original, func(t *testing.T) {
 			recorder := httptest.NewRecorder()
