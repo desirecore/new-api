@@ -31,6 +31,17 @@ Each policy operation uses the same endpoint.
 
 After upstream sync, run `go test ./middleware ./controller ./service ./relay ./relay/common ./router ./i18n ./model -count=1` and verify new video entry points authorize before routing and before payment. Run `TestVideoWalletTaskSettlement` and `TestVideoTaskWalletSettlement` on SQLite, MySQL and PostgreSQL using the existing task database test settings.
 
+## DC Jev decision routing
+
+The domestic gateway can expose `dc-jev` on `POST /v1/systemone` with the optional [dcjev plugin](../plugins/optional/dcjev/plugin.js). It uses the existing task API, billing engine and channel retry policy. No host migration or change to the original TypeSafe and domestic model routes is required.
+
+1. Install the plugin on the domestic gateway only. Apply the tiered billing expression for `dc-jev` from [deployment.json](../plugins/optional/dcjev/deployment.json). The file contains channel settings without credentials. It is also the fixture for `go test ./controller -run '^TestDCJevNativeFailover$' -count=1`.
+2. Create four dedicated channels with the same groups as the existing Jev route. Use each original channel's own credential. Set the only model to `dc-jev`, leave model mapping empty and bind only `dcjev`. The three direct vendor channels use type 61. The type 60 channel uses the task extension for the existing G gateway. Keep automatic channel disabling off for these copies so the priority list stays stable during retries.
+3. In descending priority the plugin calls SiliconFlow Kev-4b, Doubao Seed Lite, Ant LingDT 27B and TypeSafe Jev via G. Check that three retries are already available. The host handles retryable failures such as 429 and 503. A valid refusal or low confidence completes the request. The domestic retry policy stops on 400, 408, 504 and 524. Only the successful provider's input counts toward settlement. Wallet admission still needs positive credit for the free tier and enough for a reservation on a paid tier.
+4. Verify the four success paths, final answer model `dc-jev`, usage, refunds and the original routes before publishing the account model. Publish **DC Jev** as a decision-only model with protocol `system-one` and path `/systemone` relative to the account API base ending in `/v1`. Use the same audience as the existing Jev model. Do not advertise a guaranteed zero price.
+
+To roll back, withdraw the catalog entry first and then disable only the four dedicated channels and the optional plugin after requests drain. Leave the original channels, credentials, group settings and global retry policy unchanged.
+
 ## Branch Roles
 
 - `upstream/main`: clean official upstream mirror. Sync official upstream only. Do not set it as the product default.

@@ -1,0 +1,38 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "DC Jev channel configuration",
+  "description": "Credential-free settings to apply to separate New API channels. No keys or existing channel IDs belong here.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["model", "plugin", "retries", "expression", "channels"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "model": { "const": "dc-jev", "description": "Only model exposed by each dedicated channel" },
+    "plugin": { "const": "dcjev", "description": "Native route owner on the domestic gateway" },
+    "retries": { "const": 3, "description": "Existing group retry budget required after the initial attempt" },
+    "expression": { "type": "string", "minLength": 1, "description": "Task billing expression for the public model, using the selected upstream's actual input quantity" },
+    "channels": {
+      "description": "Channel settings in descending priority order, excluding provider secrets",
+      "type": "array", "minItems": 4, "maxItems": 4,
+      "items": [
+        { "allOf": [{ "$ref": "#/definitions/channel" }, { "type": "object", "properties": { "base_url": { "const": "https://api.siliconflow.cn" }, "priority": { "const": 40 }, "type": { "const": 61 } } }] },
+        { "allOf": [{ "$ref": "#/definitions/channel" }, { "type": "object", "properties": { "base_url": { "const": "https://ark.cn-beijing.volces.com" }, "priority": { "const": 30 }, "type": { "const": 61 } } }] },
+        { "allOf": [{ "$ref": "#/definitions/channel" }, { "type": "object", "properties": { "base_url": { "const": "https://maas-api.antdigital.com" }, "priority": { "const": 20 }, "type": { "const": 61 } } }] },
+        { "allOf": [{ "$ref": "#/definitions/channel" }, { "type": "object", "properties": { "base_url": { "const": "https://g.desirecore.cc" }, "priority": { "const": 10 }, "type": { "const": 60 } } }] }
+      ]
+    }
+  },
+  "definitions": {
+    "channel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["priority", "type", "base_url", "auto_ban"],
+      "properties": {
+        "priority": { "type": "integer", "description": "Higher priorities are attempted first" },
+        "type": { "type": "integer", "description": "61 for provider credentials, 60 for a New API relay" },
+        "base_url": { "type": "string", "description": "HTTPS origin paired with the credential of the selected channel" },
+        "auto_ban": { "const": 0, "description": "Keep the current priority list stable during the host's retry loop" }
+      }
+    }
+  }
+}
