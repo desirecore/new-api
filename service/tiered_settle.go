@@ -39,14 +39,15 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 
 	if usage.UsageSemantic == "anthropic" {
 		// Upstreams may report the cache-write total without a full 5m/1h
-		// split; the unlabelled remainder is billed as 5m writes.
-		split5m, split1h := relayconvert.NormalizeCacheCreationSplit(
-			usage.PromptTokensDetails.CacheCreationTokensTotal(),
-			usage.ClaudeCacheCreation5mTokens,
-			usage.ClaudeCacheCreation1hTokens,
-		)
-		cc = float64(split5m)
-		cc1h = float64(split1h)
+		// split; the unlabelled remainder is billed as 5m writes. Invalid
+		// subsets must not inflate a reported total or offset a charge.
+		short, long := usage.ClaudeCacheCreation5mTokens, usage.ClaudeCacheCreation1hTokens
+		total := usage.PromptTokensDetails.CacheCreationTokensTotal()
+		if short >= 0 && long >= 0 && (total == 0 || long <= total-short) {
+			split5m, split1h := relayconvert.NormalizeCacheCreationSplit(total, short, long)
+			cc = float64(split5m)
+			cc1h = float64(split1h)
+		}
 	}
 
 	img := float64(usage.PromptTokensDetails.ImageTokens)
@@ -116,6 +117,13 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 		// count that cc takes out of p, and an unpriced cc leaves p the extra.
 		cc12h = float64(usage.PromptTokensDetails.CacheWrite12hTokens())
 		cc -= cc12h
+		// Compatible Chat and Responses APIs include the 1h subset in the
+		// aggregate. Only split it out when an administrator priced it.
+		if usedVars["cc1h"] {
+			cc1h = float64(usage.PromptTokensDetails.CacheWrite1hTokens())
+			cc -= cc1h
+			p -= cc1h
+		}
 		ccTokens := cc
 		if usedVars["cc12h"] {
 			p -= cc12h
@@ -129,9 +137,6 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 		} else {
 			p += cc - ccTokens
 			cc = 0
-		}
-		if usedVars["cc1h"] {
-			p -= cc1h
 		}
 		if usedVars["img"] {
 			p -= img
@@ -251,6 +256,7 @@ func TryTieredSettle(relayInfo *relaycommon.RelayInfo, params billingexpr.TokenP
 	if relayInfo.BillingRequestInput != nil {
 		requestInput = *relayInfo.BillingRequestInput
 	}
+	requestInput.ImagePixels = relayInfo.BillingImagePixels
 	if relayInfo.BillingImageCount != nil {
 		requestInput.ImageCount = relayInfo.BillingImageCount
 	} else if snap.EstimatedImageCount != nil {

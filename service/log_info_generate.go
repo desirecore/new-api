@@ -367,6 +367,9 @@ func InjectTieredBillingInfo(other *model.LogOther, relayInfo *relaycommon.Relay
 				"ai": tokens.AI, "ao": tokens.AO,
 			})
 		}
+		if billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash)["image_pixels"] {
+			other.SetPublic("image_pixels", relayInfo.BillingImagePixels)
+		}
 		if result.ImageCount != nil {
 			other.SetPublic("image_count", *result.ImageCount)
 		}

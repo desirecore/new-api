@@ -128,6 +128,27 @@ func TestBuildClaudeUsageFromOpenAICacheWriteUsage(t *testing.T) {
 	assert.Equal(t, 3616, usage.BillingUsage.OpenAIUsage.PromptTokensDetails.CacheWriteTokens)
 }
 
+func TestBuildClaudeUsageFromOpenAIExplicitCacheWriteSplit(t *testing.T) {
+	t.Parallel()
+	usage := buildClaudeUsageFromOpenAIUsage(&dto.Usage{
+		PromptTokens: 2304,
+		PromptTokensDetails: dto.InputTokenDetails{
+			CacheCreationInputTokens: 2048,
+			CacheWriteTokens:         2048,
+			CacheCreation:            &dto.ClaudeCacheCreationUsage{Ephemeral1hInputTokens: 2048},
+		},
+	})
+	require.NotNil(t, usage)
+	assert.Equal(t, 256, usage.InputTokens)
+	assert.Equal(t, 2048, usage.CacheCreationInputTokens)
+	assert.Zero(t, usage.GetCacheCreation5mTokens())
+	assert.Equal(t, 2048, usage.GetCacheCreation1hTokens())
+	canonical, ok := usage.BillingUsage.CanonicalUsage()
+	require.True(t, ok)
+	assert.Equal(t, 2304, canonical.PromptTokens)
+	assert.Equal(t, 2048, canonical.PromptTokensDetails.CacheWrite1hTokens())
+}
+
 func TestStreamResponseOpenAI2ClaudeClosesTextThinkingAndToolBlocks(t *testing.T) {
 	info := &convmeta.Values{
 		ClaudeConvertInfo: &convmeta.ClaudeConvertInfo{

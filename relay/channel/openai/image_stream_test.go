@@ -1,8 +1,12 @@
 package openai
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -79,6 +83,57 @@ func TestImageExpressionUsesCompletedCountAndProtectsAbortedStreams(t *testing.T
 			}
 			assert.Equal(t, tc.want, count)
 			assert.Empty(t, info.PriceData.OtherRatios(), "expression quantities must not add a legacy multiplier")
+		})
+	}
+}
+
+func TestDeliveredImagePixels(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	var pngBody bytes.Buffer
+	require.NoError(t, png.Encode(&pngBody, image.NewGray(image.Rect(0, 0, 1024, 1024))))
+	inline := base64.StdEncoding.EncodeToString(pngBody.Bytes())
+	const delivered = `{"url":"https://example.invalid/image","size":"4000x4150"}`
+	const partial = `data: {"type":"image_edit.partial_succeeded","image_index":0,"url":"image","size":"4096x4096"}` + "\n\n"
+	const complete = `data: {"type":"image_edit.completed","usage":{"generated_images":1,"input_tokens":6,"output_tokens":3}}` + "\n\n"
+	const expr = `tier("image",p+c)*(image_pixels>=16600000 ? 0.5 : 1)`
+	for _, tc := range []struct {
+		name, body string
+		stream     bool
+		want       int64
+	}{
+		{"threshold", `{"data":[` + delivered + `],"usage":{"generated_images":1}}`, false, 16_600_000},
+		{"wrapped JSON", `{"data":[` + delivered + `]}`, true, 16_600_000},
+		{"file header overrides metadata", `{"data":{"b64_json":"` + inline + `","size":"4096x4096"}}`, false, 1_048_576},
+		{"file header alone", `{"data":[{"b64_json":"` + inline + `"}]}`, false, 1_048_576},
+		{"mixed dimensions", `{"data":[` + delivered + `,{"url":"second","size":"4096x4052"}]}`, false, 4096 * 4052},
+		{"partial failure", `{"data":[` + delivered + `,{"error":{"code":"1027"}}],"usage":{"generated_images":1}}`, false, 16_600_000},
+		{"missing one size", `{"data":[` + delivered + `,{"url":"second"}]}`, false, 0},
+		{"inconsistent count", `{"data":[` + delivered + `],"usage":{"generated_images":2}}`, false, 0},
+		{"unbounded", `{"data":[{"url":"image","size":"18446744073709551615x4096"}]}`, false, 0},
+		{"unrealistic", `{"data":[{"url":"image","size":"8192x8192"}]}`, false, 0},
+		{"no payload", `{"data":[{"size":"4096x4096"}]}`, false, 0},
+		{"completed stream", partial + complete, true, 16_777_216},
+		{"truncated stream", partial, true, 0},
+		{"stream count mismatch", partial + partial + complete, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			contentType := "application/json"
+			if strings.HasPrefix(tc.body, "data:") {
+				contentType = "text/event-stream"
+			}
+			ctx, _, resp, info := newImageTestContext(t, tc.body, contentType, tc.stream)
+			info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{ExprString: expr, ExprHash: billingexpr.ExprHashString(expr)}
+			if tc.stream {
+				_, apiErr := OpenaiImageStreamHandler(ctx, info, resp)
+				require.Nil(t, apiErr)
+			} else {
+				_, apiErr := OpenaiImageHandler(ctx, info, resp)
+				require.Nil(t, apiErr)
+			}
+			assert.Equal(t, tc.want, info.BillingImagePixels)
 		})
 	}
 }

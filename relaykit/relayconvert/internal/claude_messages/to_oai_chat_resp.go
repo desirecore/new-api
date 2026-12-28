@@ -494,6 +494,22 @@ func setMessageDeltaUsageInt(data string, path string, localValue int) string {
 	return patchedData
 }
 
+// DeltaRepeatsCacheRead checks for the exact transition from uncached input
+// to inclusive input on a cache hit. Only compare the first delta to native
+// message_start usage. An upstream billing snapshot always takes precedence.
+func (info *ClaudeResponseInfo) DeltaRepeatsCacheRead(delta *dto.ClaudeUsage) bool {
+	if info == nil || info.Done || !info.billingUsageSynthesized || info.Usage == nil || delta == nil || delta.BillingUsage != nil {
+		return false
+	}
+	start := info.Usage
+	read := start.PromptTokensDetails.CachedTokens
+	return start.PromptTokens > 0 && read > 0 && delta.CacheReadInputTokens == read &&
+		delta.InputTokens > start.PromptTokens && delta.InputTokens-start.PromptTokens == read &&
+		start.PromptTokensDetails.CachedCreationTokens == 0 && start.ClaudeCacheCreation5mTokens == 0 &&
+		start.ClaudeCacheCreation1hTokens == 0 && delta.CacheCreationInputTokens == 0 &&
+		delta.GetCacheCreation5mTokens() == 0 && delta.GetCacheCreation1hTokens() == 0
+}
+
 func FormatClaudeResponseInfo(claudeResponse *dto.ClaudeResponse, oaiResponse *dto.ChatCompletionsStreamResponse, claudeInfo *ClaudeResponseInfo) bool {
 	if claudeInfo == nil {
 		return false

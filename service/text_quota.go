@@ -537,6 +537,11 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		other.SetPublic("input_tokens_total", billingUsage.InputTokens)
 	}
 	if tieredBillingApplied {
+		if tieredResult != nil && billingUsage != nil && !summary.IsClaudeUsageSemantic {
+			if written1h := billingUsage.PromptTokensDetails.CacheWrite1hTokens(); written1h > 0 {
+				other.SetPublic("cache_creation_tokens_1h", written1h)
+			}
+		}
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 
 	}

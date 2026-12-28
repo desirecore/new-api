@@ -66,6 +66,7 @@ func TestGetAndValidOpenAIImageRequestMultipartStream(t *testing.T) {
 		writer := multipart.NewWriter(&body)
 		require.NoError(t, writer.WriteField("model", "gpt-image-1"))
 		require.NoError(t, writer.WriteField("prompt", "edit this image"))
+		require.NoError(t, writer.WriteField("area", "2K"))
 		require.NoError(t, writer.WriteField("stream", streamValue))
 		if withImage {
 			part, err := writer.CreateFormFile("image", "input.png")
@@ -102,6 +103,7 @@ func TestGetAndValidOpenAIImageRequestMultipartStream(t *testing.T) {
 		billing, err := ResolveImageBillingRequestInput(c, &relaycommon.RelayInfo{Request: req}, billingexpr.RequestInput{})
 		require.NoError(t, err)
 		require.Equal(t, 1, *billing.ImageCount)
+		require.Contains(t, string(billing.Body), `"area":"2K"`)
 		require.NotContains(t, string(billing.Body), "fake image")
 		require.NotContains(t, string(billing.Body), "edit this image")
 	})

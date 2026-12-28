@@ -1,15 +1,21 @@
 package openai
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -18,6 +24,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
+	_ "golang.org/x/image/webp"
 )
 
 // OpenaiImageHandler handles non-streaming OpenAI image responses
@@ -40,7 +47,7 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
 
-	info.UpdateImageCount(openaiImageResponseCount(responseBody))
+	observeImageDelivery(info, responseBody)
 
 	// 写入新的 response body
 	service.IOCopyBytesGracefully(c, resp, responseBody)
@@ -48,6 +55,99 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 	normalizeOpenAIUsage(&usageResp.Usage)
 	applyUsagePostProcessing(info, &usageResp.Usage, responseBody)
 	return &usageResp.Usage, nil
+}
+
+// Image discounts apply to the entire request. Keep the smallest successful
+// delivery, never the sum, and require evidence for every delivered payload.
+type imageDelivery struct {
+	count     int64
+	minPixels int64
+	invalid   bool
+}
+
+func billsImagePixels(info *relaycommon.RelayInfo) bool {
+	if info == nil || info.TieredBillingSnapshot == nil {
+		return false
+	}
+	snap := info.TieredBillingSnapshot
+	return billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash)["image_pixels"]
+}
+
+func observeImageDelivery(info *relaycommon.RelayInfo, body []byte) {
+	count := openaiImageResponseCount(body)
+	info.UpdateImageCount(count)
+	if !billsImagePixels(info) {
+		return
+	}
+	var delivery imageDelivery
+	for _, item := range ojson.GetBytesNoCopy(body, "data").Array() {
+		if openaiImageDataHasField(item, "url") || openaiImageDataHasField(item, "b64_json") {
+			delivery.observe(item)
+		}
+	}
+	if delivery.count == count {
+		info.BillingImagePixels = delivery.pixels(ojson.GetBytesNoCopy(body, "usage.generated_images"))
+	}
+}
+
+func (d *imageDelivery) observe(item ojson.Result) {
+	d.count++
+	if d.invalid || d.count > dto.MaxImageN || (!openaiImageDataHasField(item, "url") && !openaiImageDataHasField(item, "b64_json")) {
+		d.invalid = true
+		return
+	}
+	pixels := deliveredImagePixels(item)
+	if pixels == 0 {
+		d.invalid = true
+		return
+	}
+	if d.count == 1 || pixels < d.minPixels {
+		d.minPixels = pixels
+	}
+}
+
+func (d imageDelivery) pixels(generated ojson.Result) int64 {
+	if d.invalid || (generated.Exists() && generated.Raw != strconv.FormatInt(d.count, 10)) {
+		return 0
+	}
+	return d.minPixels
+}
+
+func deliveredImagePixels(item ojson.Result) int64 {
+	// Inline headers describe the delivered bytes. Bound metadata reads and
+	// never fetch delivery URLs. H3 reports the actual dimensions in data[].size.
+	if encoded := item.Get("b64_json"); encoded.Type == ojson.String && encoded.Raw != `""` {
+		reader := base64.NewDecoder(base64.StdEncoding, strings.NewReader(encoded.String()))
+		if cfg, _, err := image.DecodeConfig(io.LimitReader(reader, 64<<10)); err == nil {
+			return h3Pixels(int64(cfg.Width), int64(cfg.Height))
+		}
+	}
+	size := item.Get("size")
+	if size.Type != ojson.String || len(size.Raw) > 13 {
+		return 0
+	}
+	w, h, ok := strings.Cut(size.String(), "x")
+	if !ok {
+		return 0
+	}
+	width, errW := strconv.ParseUint(w, 10, 16)
+	height, errH := strconv.ParseUint(h, 10, 16)
+	if errW != nil || errH != nil {
+		return 0
+	}
+	return h3Pixels(int64(width), int64(height))
+}
+
+func h3Pixels(width, height int64) int64 {
+	// Enforce the provider's area and aspect bounds before multiplying.
+	if width <= 0 || height <= 0 || max(width, height) > 20_000_000 || max(width, height) > 3*min(width, height) {
+		return 0
+	}
+	pixels := width * height
+	if pixels < 655_360 || pixels > 20_000_000 {
+		return 0
+	}
+	return pixels
 }
 
 // openaiImageResponseCount counts billable images in an OpenAI-format image
@@ -141,6 +241,9 @@ func OpenaiImageStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 	usage := &dto.Usage{}
 	var lastStreamData []byte
 	var completedImages int64
+	meterPixels := billsImagePixels(info)
+	var delivery imageDelivery
+	var settledPixels int64
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		raw := common.StringToByteSlice(data)
@@ -161,6 +264,19 @@ func OpenaiImageStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 			}
 			if chunk.Type == "image_generation.completed" || chunk.Type == "image_edit.completed" {
 				completedImages++
+			}
+			if meterPixels {
+				switch chunk.Type {
+				case "image_generation.partial_succeeded", "image_edit.partial_succeeded":
+					delivery.observe(ojson.Parse(data))
+					settledPixels = 0
+				case "image_generation.completed", "image_edit.completed":
+					event := ojson.Parse(data)
+					if openaiImageDataHasField(event, "url") || openaiImageDataHasField(event, "b64_json") {
+						delivery.observe(event)
+					}
+					settledPixels = delivery.pixels(event.Get("usage.generated_images"))
+				}
 			}
 		}
 		if err := writeOpenaiImageStreamChunk(c, raw); err != nil {
@@ -187,6 +303,9 @@ func OpenaiImageStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 			info.StreamStatus.EndReason == relaycommon.StreamEndReasonEOF
 		if upstreamFinished || completedImages > int64(info.RequestedImageCount()) {
 			info.UpdateImageCount(completedImages)
+		}
+		if meterPixels && upstreamFinished && !info.StreamStatus.HasErrors() {
+			info.BillingImagePixels = settledPixels
 		}
 	}
 	return usage, nil
@@ -277,7 +396,7 @@ func openaiImageJSONAsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo,
 	normalizeOpenAIUsage(&usageResp.Usage)
 	applyUsagePostProcessing(info, &usageResp.Usage, responseBody)
 
-	info.UpdateImageCount(openaiImageResponseCount(responseBody))
+	observeImageDelivery(info, responseBody)
 
 	helper.SetEventStreamHeaders(c)
 	c.Status(http.StatusOK)

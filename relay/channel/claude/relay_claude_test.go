@@ -65,6 +65,55 @@ func TestClaudeStreamFinalUsageEstimatesOnlyUncountedUsage(t *testing.T) {
 	}
 }
 
+func TestKimiCodingMessagesCacheReadAccounting(t *testing.T) {
+	const coding = "https://api.kimi.com/coding"
+	for _, tc := range []struct {
+		name, baseURL                 string
+		start, read, final, finalRead int
+		write, want                   int
+	}{
+		{"inclusive final input", coding, 120, 1000, 1120, 1000, 0, 120},
+		{"stable partial hit", coding, 97, 1000, 97, 1000, 0, 97},
+		{"stable full hit", coding, 0, 930, 0, 930, 0, 0},
+		{"independent input revision", coding, 120, 1000, 1121, 1000, 0, 1121},
+		{"read changed", coding, 120, 1000, 1120, 500, 0, 1120},
+		{"no terminal read evidence", coding, 120, 1000, 1120, 0, 0, 1120},
+		{"concurrent write", coding, 120, 1000, 1120, 1000, 16, 1120},
+		{"another messages endpoint", "https://api.anthropic.com", 120, 1000, 1120, 1000, 0, 1120},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			info := &relaycommon.RelayInfo{
+				RelayFormat: types.RelayFormatClaude,
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeAnthropic, ChannelBaseUrl: tc.baseURL},
+			}
+			state := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+			start := fmt.Sprintf(`{"type":"message_start","message":{"model":"kimi-k3","usage":{"input_tokens":%d,"cache_read_input_tokens":%d,"cache_creation_input_tokens":0,"output_tokens":0}}}`, tc.start, tc.read)
+			delta := fmt.Sprintf(`{"type":"message_delta","usage":{"input_tokens":%d,"cache_read_input_tokens":%d,"cache_creation_input_tokens":%d,"output_tokens":42,"output_tokens_details":{"thinking_tokens":33}}}`, tc.final, tc.finalRead, tc.write)
+			require.Nil(t, HandleStreamResponseData(c, info, state, start))
+			require.Nil(t, HandleStreamResponseData(c, info, state, delta))
+			HandleStreamFinalResponse(c, info, state)
+			usage, ok := state.Usage.BillingUsage.CanonicalUsage()
+			require.True(t, ok)
+			assert.Equal(t, tc.want, usage.PromptTokens)
+			assert.Equal(t, tc.want, state.Usage.PromptTokens)
+			assert.Equal(t, 42, usage.CompletionTokens)
+			assert.Equal(t, 33, state.Usage.CompletionTokenDetails.ReasoningTokens)
+			if tc.want != tc.final {
+				assert.Equal(t, 1120, usage.InputTokens)
+				assert.Equal(t, 1000, usage.PromptTokensDetails.CachedTokens)
+				assert.Contains(t, w.Body.String(), "data: "+delta+"\n")
+				require.Len(t, info.ConversionDiagnostics(), 1)
+				assert.Equal(t, "kimi_coding_delta_includes_cache_read", info.ConversionDiagnostics()[0].Code)
+			} else {
+				assert.Empty(t, info.ConversionDiagnostics())
+			}
+		})
+	}
+}
+
 func TestResponseOpenAI2ClaudeToolUseInputIsObject(t *testing.T) {
 	tests := []struct {
 		name string
