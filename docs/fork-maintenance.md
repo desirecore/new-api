@@ -215,6 +215,9 @@ The `MiMoASRBilling` option is absent by default. Only native, non-playground Ch
 | Legacy charge with admin-only comparison | `{"mode":"shadow","channel_id":1,"price_per_hour":0.5}` |
 | One pilot, shadow for others | `{"mode":"seconds","channel_id":1,"price_per_hour":0.5,"pilot_user_id":2}` |
 | All eligible users | `{"mode":"seconds","channel_id":1,"price_per_hour":0.5,"all_users":true}` |
+| All eligible users, multiple channels | `{"mode":"seconds","channel_ids":[1,2],"price_per_hour":0.5,"all_users":true}` |
+
+Use exactly one channel field. The nonempty list admits distinct positive IDs, with normal channel priority and weights. On retry the gateway retains the billing group and tries an eligible channel it has not attempted. Explicitly test `mimo-v2.5-asr` on native Chat channels to verify the upstream seconds before automatic recovery. See [multi-channel rollout and rollback](releases/v1.0.0-rc.52-desirecore.8.md) before enabling this option.
 
 After each reload, verify [the rollout checks](releases/v1.0.0-rc.52-desirecore.5.md) on fresh requests. The reservation freezes the policy and uses the duration of one inline MP3/WAV rounded up plus one second. The provider can report an additional second near audio frame boundaries. Only a completed response with consistent positive integer `usage.seconds` within that bound settles. Repeated cumulative SSE snapshots count once. Missing or invalid evidence releases the reservation and emits an error. No token fallback applies to a seconds reservation. The final quota is rounded once per request after multiplying seconds, hourly price, group ratio and quota per unit and dividing by 3600.
 

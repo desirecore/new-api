@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -13,15 +14,155 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/pkg/mimoasr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMiMoASRChannelProbe(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Log{}))
+	user := model.User{Username: "probe", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Group: "default", Quota: 5000}
+	require.NoError(t, db.Create(&user).Error)
+	originalRatio := ratio_setting.ModelRatio2JSONString()
+	originalLog := common.LogConsumeEnabled
+	originalTimeout := constant.StreamingTimeout
+	originalEnable := common.AutomaticEnableChannelEnabled
+	common.AutomaticEnableChannelEnabled = true
+	constant.StreamingTimeout = 5
+	common.LogConsumeEnabled = true
+	common.OptionMapRWMutex.Lock()
+	originalOptions := common.OptionMap
+	common.OptionMap = map[string]string{mimoasr.Option: `{"mode":"seconds","channel_ids":[70,82,83,93],"price_per_hour":0.5,"all_users":true}`}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = originalOptions
+		common.OptionMapRWMutex.Unlock()
+		common.LogConsumeEnabled = originalLog
+		constant.StreamingTimeout = originalTimeout
+		common.AutomaticEnableChannelEnabled = originalEnable
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(originalRatio))
+	})
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"mimo-v2.5-asr":1,"text-only":1}`))
+	if service.GetHttpClient() == nil {
+		service.InitHttpClient()
+	}
+
+	const ok = `{"model":"mimo-v2.5-asr","choices":[{"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"total_tokens":12,"seconds":2}}`
+	for _, tc := range []struct {
+		name      string
+		body      string
+		status    int
+		wantIssue string
+		stream    bool
+	}{
+		{"scheduled", ok, 200, "", false},
+		{"manual_stream", "data: " + strings.Replace(ok, `"message"`, `"delta"`, 1) + "\n\ndata: [DONE]\n\n", 200, "", true},
+		{"wrong_model", `{"model":"other","choices":[{"finish_reason":"stop"}],"usage":{"seconds":1}}`, 200, "invalid_response", false},
+		{"incomplete", `{"model":"mimo-v2.5-asr","choices":[{"finish_reason":"length"}],"usage":{"seconds":1}}`, 200, "incomplete_response", false},
+		{"missing_seconds", `{"model":"mimo-v2.5-asr","choices":[{"finish_reason":"stop"}],"usage":{}}`, 200, "missing_seconds", false},
+		{"bad_seconds", `{"model":"mimo-v2.5-asr","choices":[{"finish_reason":"stop"}],"usage":{"seconds":3}}`, 200, "invalid_seconds", false},
+		{"quota_exhausted", `{"error":{"type":"quota_exhausted","message":"no quota"}}`, 429, "no quota", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/v1/chat/completions", r.URL.Path)
+				var req dto.GeneralOpenAIRequest
+				assert.NoError(t, common.DecodeJson(r.Body, &req))
+				assert.Equal(t, mimoasr.Model, req.Model)
+				assert.Nil(t, req.MaxTokens)
+				if assert.Len(t, req.Messages, 1) {
+					assert.Equal(t, "user", req.Messages[0].Role)
+					assert.Len(t, req.Messages[0].Content, 1)
+				}
+				meter, err := mimoasr.Prepare(r.Context(), &req, mimoasr.Policy{Mode: "seconds", All: true}, user.Id, 500000, 1)
+				if assert.NoError(t, err) {
+					assert.Equal(t, 1000, meter.InputMS)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if tc.stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer upstream.Close()
+			ch := &model.Channel{Id: 83, Type: constant.ChannelTypeOpenAI, Name: "probe", Key: "unused", BaseURL: &upstream.URL, Models: mimoasr.Model, TestModel: common.GetPointer(mimoasr.Model), Status: common.ChannelStatusAutoDisabled, Group: "default"}
+			requested, endpoint := "", ""
+			if tc.stream {
+				ch.TestModel = nil
+				requested, endpoint = mimoasr.Model, string(constant.EndpointTypeOpenAI)
+			}
+			result := testChannel(t.Context(), ch, user.Id, requested, endpoint, tc.stream)
+			assert.Equal(t, tc.wantIssue == "", service.ShouldEnableChannel(result.newAPIError, ch.Status))
+			if tc.wantIssue != "" {
+				require.ErrorContains(t, result.localErr, tc.wantIssue)
+				require.NotNil(t, result.newAPIError)
+				if tc.status == 429 {
+					assert.Equal(t, 429, result.newAPIError.StatusCode)
+					assert.Equal(t, "upstream", service.RelayErrorSource(result.newAPIError))
+				}
+				return
+			}
+			require.NoError(t, result.localErr)
+			require.Nil(t, result.newAPIError)
+		})
+	}
+	var logs []model.Log
+	require.NoError(t, db.Where("model_name = ?", mimoasr.Model).Find(&logs).Error)
+	require.Len(t, logs, 2)
+	for _, log := range logs {
+		assert.Zero(t, log.Quota)
+		assert.Contains(t, log.Other, `"asr_duration_seconds":2`)
+	}
+	var after model.User
+	require.NoError(t, db.First(&after, user.Id).Error)
+	assert.Equal(t, user.Quota, after.Quota)
+
+	t.Run("probe_scope", func(t *testing.T) {
+		var calls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			var req dto.GeneralOpenAIRequest
+			assert.NoError(t, common.DecodeJson(r.Body, &req))
+			if assert.Len(t, req.Messages, 1) {
+				assert.Equal(t, "hi", req.Messages[0].Content)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(ok))
+		}))
+		defer server.Close()
+		ch := &model.Channel{Id: 99, Type: constant.ChannelTypeOpenAI, Key: "unused", BaseURL: &server.URL, Models: mimoasr.Model}
+		result := testChannel(t.Context(), ch, user.Id, mimoasr.Model, "", false)
+		require.ErrorContains(t, result.localErr, "invalid MiMo ASR billing route")
+		assert.Zero(t, calls.Load())
+		// Inferring a first model does not opt a channel into audio probes.
+		require.NoError(t, testChannel(t.Context(), ch, user.Id, "", "", false).localErr)
+		ch.TestModel = common.GetPointer(mimoasr.Model)
+		require.NoError(t, testChannel(t.Context(), ch, user.Id, "text-only", "", false).localErr)
+		assert.EqualValues(t, 2, calls.Load())
+		settings := model_setting.GetGlobalSettings()
+		previous := *settings
+		t.Cleanup(func() { *settings = previous })
+		settings.PassThroughRequestEnabled = false
+		settings.ChatCompletionsToResponsesPolicy = model_setting.ChatCompletionsToResponsesPolicy{
+			Enabled: true, ChannelIDs: []int{83}, ModelPatterns: []string{"^mimo-"},
+		}
+		ch.Id = 83
+		result = testChannel(t.Context(), ch, user.Id, mimoasr.Model, "", false)
+		require.ErrorContains(t, result.localErr, "invalid MiMo ASR billing route")
+		assert.EqualValues(t, 2, calls.Load())
+	})
+}
 
 func TestGetChannelDefaultBaseURLsUsesBuiltInDefaults(t *testing.T) {
 	originalBaseURLs := constant.ChannelBaseURLs
