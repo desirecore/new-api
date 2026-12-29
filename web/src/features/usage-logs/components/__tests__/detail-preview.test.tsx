@@ -78,6 +78,7 @@ function DetailPreview(props: {
   other: LogOtherData
   isAdmin: boolean
   type?: number
+  column?: 'content' | 'prompt_tokens'
 }) {
   const table = useReactTable({
     data: [makeLog(props.other, props.type)],
@@ -87,8 +88,8 @@ function DetailPreview(props: {
   const cell = table
     .getRowModel()
     .rows[0].getAllCells()
-    .find((item) => item.column.id === 'content')
-  if (!cell) throw new Error('The log must have a content column')
+    .find((item) => item.column.id === (props.column ?? 'content'))
+  if (!cell) throw new Error('Missing log column')
   return flexRender(cell.column.columnDef.cell, cell.getContext())
 }
 const plugin = {
@@ -131,6 +132,26 @@ function renderPreview(other: LogOtherData, isAdmin = true, type?: number) {
   )
   return screen.getByRole('button', { name: /./ })
 }
+
+test('shows cache-only usage in the token column when input and output are zero', () => {
+  render(
+    <I18nextProvider i18n={i18n}>
+      <QueryClientProvider client={client}>
+        <DetailPreview
+          isAdmin
+          column='prompt_tokens'
+          other={{
+            cache_tokens: 100,
+            cache_write_tokens: 600,
+            cache_creation_tokens_1h: 200,
+          }}
+        />
+      </QueryClientProvider>
+    </I18nextProvider>
+  )
+  expect(screen.getByText(/↓ 100/)).toBeVisible()
+  expect(screen.getByText('↑ 600')).toBeVisible()
+})
 
 test('keeps log details open when the parent refreshes with unchanged data', async () => {
   const other = { model_price: 0.25 }

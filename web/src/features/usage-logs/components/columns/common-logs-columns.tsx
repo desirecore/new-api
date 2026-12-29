@@ -741,12 +741,16 @@ export function useCommonLogsColumns(
 
           const promptTokens = log.prompt_tokens || 0
           const completionTokens = log.completion_tokens || 0
-          if (promptTokens === 0 && completionTokens === 0) {
-            return <span className='text-muted-foreground text-xs'>-</span>
-          }
-
           const cacheReadTokens = other?.cache_tokens || 0
           const cacheWriteTokens = cacheWriteTotal(other)
+          if (
+            promptTokens === 0 &&
+            completionTokens === 0 &&
+            cacheReadTokens === 0 &&
+            cacheWriteTokens === 0
+          ) {
+            return <span className='text-muted-foreground text-xs'>-</span>
+          }
 
           return (
             <div className='flex flex-col gap-0.5'>
