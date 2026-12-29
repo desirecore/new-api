@@ -101,3 +101,10 @@ channel.upstream_update_failed_channels: "失敗管道 ID（顯示 {{.Shown}}/{{
 channel.upstream_update_more_omitted: "（其餘 {{.Count}} 個已省略）"
 
 channel.notify_scheduled_subject: "渠道「{{.Name}}」(#{{.Id}}) 外掛通知"
+
+gateway.failed: "這次請求未能完成。"
+gateway.interrupted: "回覆中斷，內容可能不完整。"
+gateway.context: "對話內容超出上下文長度限制。"
+gateway.too_large: "請求內容過大。"
+gateway.unavailable: "模型暫時無法使用。"
+gateway.limited: "請求過於頻繁，請稍後再試。"

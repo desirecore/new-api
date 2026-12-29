@@ -583,7 +583,10 @@ func TokenAuth() func(c *gin.Context) {
 			}
 		}
 		if err != nil {
-			if errors.Is(err, model.ErrDatabase) {
+			if service.GatewayNegotiated(c) && errors.Is(err, model.ErrTokenInvalid) && exhaustedGatewayToken(c, token, key) {
+				service.SetGatewayRejection(c, "token_quota_insufficient")
+				abortWithOpenAiMessage(c, http.StatusForbidden, common.TranslateMessage(c, i18n.MsgTokenInvalid))
+			} else if errors.Is(err, model.ErrDatabase) {
 				common.SysLog(common.LogText("TokenAuth ValidateUserToken database error: %s", err.Error()))
 				abortWithOpenAiMessage(c, http.StatusInternalServerError,
 					common.TranslateMessage(c, i18n.MsgDatabaseError))
@@ -731,4 +734,21 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
 		}
 	}
 	return nil
+}
+
+// Only disclose an exhausted budget to a valid, unexpired credential at
+// an allowed address. This predicate never grants access to the relay.
+func exhaustedGatewayToken(c *gin.Context, token *model.Token, key string) bool {
+	if token == nil || token.Key != key || token.UnlimitedQuota || token.RemainQuota > 0 ||
+		(token.Status != common.TokenStatusEnabled && token.Status != common.TokenStatusExhausted) ||
+		(token.ExpiredTime != -1 && token.ExpiredTime < common.GetTimestamp()) {
+		return false
+	}
+	if allowed := token.GetIpLimits(); len(allowed) > 0 {
+		if ip := net.ParseIP(c.ClientIP()); ip == nil || !common.IsIpInCIDRList(ip, allowed) {
+			return false
+		}
+	}
+	user, err := model.GetUserCache(token.UserId)
+	return err == nil && user != nil && user.Status == common.UserStatusEnabled
 }

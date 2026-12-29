@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -323,4 +324,67 @@ func TestShouldDisableChannelIgnoresLocalErrors(t *testing.T) {
 			assert.Equal(t, wantHealth, events[1].Health, "the logged health matches the disable decision")
 		})
 	}
+}
+
+func TestGatewayV1NoUnsafeSecondDispatch(t *testing.T) {
+	for _, tc := range []string{"deadline", "cancelled", "client_received_ping", "unselected", "third_attempt"} {
+		t.Run(tc, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			c.Set("channel_id", 2)
+			g := &gatewayRequest{c: c, started: time.Now(), outbound: 1, nextID: 2}
+			g.writer = &gatewayWriter{ResponseWriter: c.Writer, request: g}
+			c.Set(gatewayContextKey, g)
+			switch tc {
+			case "deadline":
+				g.started = time.Now().Add(-10 * time.Second)
+			case "cancelled":
+				ctx, cancel := context.WithCancel(c.Request.Context())
+				cancel()
+				c.Request = c.Request.WithContext(ctx)
+			case "client_received_ping":
+				_, err := c.Writer.WriteString(": PING\n\n")
+				require.NoError(t, err)
+			case "unselected":
+				g.nextID = 3
+			case "third_attempt":
+				g.outbound = 2
+			}
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++ }))
+			req, err := http.NewRequest(http.MethodPost, server.URL, nil)
+			require.NoError(t, err)
+			_, err = GatewayHTTP(c, server.Client(), req)
+			server.Close()
+			require.Error(t, err)
+			assert.Zero(t, calls)
+		})
+	}
+}
+
+func TestGatewayV1ConnectionRefusalAndRecovery(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Set("channel_id", 1)
+	route := &gatewayRoute{Channels: []gatewayChannel{{ID: 1, Domain: "first"}, {ID: 2, Domain: "first"}, {ID: 3, Domain: "independent"}}, until: make(map[string]time.Time)}
+	g := &gatewayRequest{c: c, started: time.Now(), route: route, plainText: true}
+	g.writer = &gatewayWriter{ResponseWriter: c.Writer, request: g}
+	c.Set(gatewayContextKey, g)
+	server := httptest.NewServer(http.NotFoundHandler())
+	server.Close()
+	req, err := http.NewRequest(http.MethodPost, server.URL, nil)
+	require.NoError(t, err)
+	_, err = GatewayHTTP(c, server.Client(), req)
+	require.Error(t, err)
+	failure := types.NewError(err, types.ErrorCodeDoRequestFailed)
+	decision := DecideRelayRetry(c, failure, 0)
+	assert.Equal(t, "stop", decision.Action)
+	assert.Equal(t, "not_accepted", g.failure.Acceptance)
+	now := time.Now()
+	active, cooling := route.available(now, false)
+	assert.Equal(t, []int{3}, active)
+	assert.Equal(t, 2, cooling)
+	active, cooling = route.available(now.Add(16*time.Second), false)
+	assert.Equal(t, []int{1, 2, 3}, active)
+	assert.Zero(t, cooling)
 }

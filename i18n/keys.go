@@ -19,6 +19,13 @@ const (
 	MsgAuthTokenGroupDeprecated   = "auth.token_group_deprecated"
 	MsgAuthChannelSelectForbidden = "auth.channel_select_forbidden"
 
+	MsgGatewayFailed      = "gateway.failed"
+	MsgGatewayInterrupted = "gateway.interrupted"
+	MsgGatewayContext     = "gateway.context"
+	MsgGatewayTooLarge    = "gateway.too_large"
+	MsgGatewayUnavailable = "gateway.unavailable"
+	MsgGatewayLimited     = "gateway.limited"
+
 	MsgRateLimitReached      = "rate_limit.reached"
 	MsgRateLimitTotalReached = "rate_limit.total_reached"
 

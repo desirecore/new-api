@@ -11,6 +11,37 @@ This fork is maintained as a customized product based on official upstream. Dedi
 - Keep local customization distinct from urgent temporary patches. Only temporary patches require entries in `docs/patches.md`; permanent local features do not need an expected official replacement.
 - Upstream synchronization must preserve intentional local behavior. Resolve conflicts by comparing both implementations, integrating relevant upstream fixes, and retaining the required local differences.
 
+## DesireCore text gateway
+
+Use an isolated preview workload and an empty database for the first check. This change adds no migration. An older deployment may still run migrations from the intervening base releases. In particular, do not point an rc.52 preview binary at a shared rc.45 database. Disable periodic upstream tests, outbound notifications and payment callbacks in the fixture. Keep the workload off production ingress.
+
+Set `DESIRECORE_GATEWAY_V1=true` and restart. A POST to `/v1/messages`, `/v1/chat/completions` or `/v1/responses` opts in with exactly one `X-DesireCore-Error-Version: 1` header. Other callers retain the existing error and retry policy. The gateway reserves this header and `X-New-Api-Request-Id` against upstream overrides. Negotiated HTTP and SSE responses return version 1, the gateway request ID in both `X-New-Api-Request-Id` and `X-Oneapi-Request-Id`, and the native protocol payload. Header names are case insensitive. Treat the extension as trusted only on the official configured endpoint with matching headers and ID.
+
+On failure, the native `error` object and `desirecore` are siblings. For example, two confirmed provider refusals on Messages return HTTP 429 with a fresh ID in place of `example-1`.
+
+```json
+{"type":"error","error":{"type":"rate_limit_error","code":"upstream_rate_limited","message":"Too many requests. Please try again later."},"desirecore":{"version":1,"request_id":"example-1","reason":"upstream_rate_limited","acceptance":"not_accepted","outcome":"failed","fallback":"exhausted","replay":"forbidden"}}
+```
+
+Messages and Responses use `event: error` after streaming starts. Chat Completions sends an error data frame followed by `[DONE]`. An error overrides a trailing terminator. A missing terminal after text is `stream_interrupted` with `accepted/incomplete`. A tool delta indicates `accepted/unknown`. A heartbeat alone leaves acceptance unknown. Cancellation can leave no final response. The gateway updates affinity only on successful delivery with a complete protocol outcome. A repair marked `conditional` requires the caller to check its own state, cancellation and budget. It does not authorize an automatic replay or establish whether a charge was posted.
+
+### Selecting a backup
+
+Enable `RetryTimes=1` in the isolated instance's system options and configure `DESIRECORE_TEXT_FALLBACK_ROUTES` using the example in [the environment template](../.env.example). The list maps one exact authorized `group`, `model` and `path` to `channels`. Replace the example IDs with the local channel IDs. The administrator must verify that all listed channels serve the same model revision, pricing, context window and text features on that protocol. Give every shared quota pool, credential or common failure source the same opaque `domain`. Never put a credential or provider address in this list. A tool request can initially select a listed channel only when `tools` is explicitly true. It is never replayed. A malformed or duplicate route disables backup selection. With no matching rule, negotiated requests have one attempt.
+
+- The first selection still uses existing pins, affinity, group, model, path, priority and weight. An empty selection checks configured and enabled abilities within the allowed groups. A missing model yields 404, disabled supply or incompatible routes yield 503, and failed lookups yield `routing_error`.
+- A backup is possible for a plain text request up to 1 MiB. A Responses request must explicitly set `store:false`. Only a confirmed pre-connection dial refusal, or an original HTTP 429 with a recognized structured limit or quota code and operator-verified `reject_429:true`, can qualify. Enable that flag only when the upstream guarantees that the corresponding 429 means no execution. Transport ambiguity, conflicting status mappings, strict binding, plugins, pass-through, a committed response and cancellation stop automatic switching.
+- The gateway excludes the failed channel and domain, identical keys or base URLs, different adapters or model mappings, multi-key channels and request overrides. Existing priority and weight choose among the remaining authorized candidates. At most one backup may start within eight seconds of request entry. The original request deadline and cancellation govern generation and streaming.
+- One confirmed eligible refusal cools the affected domain for 15 seconds in this process, scoped to group, model and path. Normal selection resumes on the first request after expiry. Multiple replicas maintain independent cooldowns. The mechanism does not reactivate administratively disabled channels.
+
+### Checking a preview and rolling back
+
+Set `ERROR_LOG_ENABLED=true` and enable consumption logs. Use a synthetic high-priority A that returns a structured 429 and an independent lower-priority B. Group by the gateway request ID. In administrator logs, `other.admin_info.use_channel` shows the selected IDs and `other.admin_info.request_policy` records the attempt, decision, acceptance and outcome. Confirm one consumption row on B and one corresponding net debit to the wallet and token. The next turn should skip A until cooldown expiry. With both sources refusing, verify at most two sends, a single public failure and no net debit. With a 5xx or a cut stream, verify one send only and reconcile any charge against the actual usage log. The client cannot infer a refund from an error code.
+
+Run `GOWORK=off go test ./controller ./service -run '^TestGatewayV1' -count=1` with disposable MySQL and PostgreSQL databases in `TEST_MYSQL_DSN` and `TEST_POSTGRES_DSN`. SQLite is built in. Run `go vet ./...`, `go build ./...` and `make test` after upstream merges. Recheck relay middleware order, body replay, request policy, stream terminators, affinity and billing.
+
+To stop switching while retaining safe errors, clear `DESIRECORE_TEXT_FALLBACK_ROUTES` and restart. To restore the previous public behavior, unset both gateway variables, restore the prior retry option and restart. For an isolated preview, withdraw its test route and retire the workload with its disposable database. Never roll an older binary onto a database upgraded by a newer base release without a verified restore procedure.
+
 ## DesireCore trial video access
 
 Video generation may use only eligible, non-trial credits, including paid and promotional credits. A mixed wallet must cover the full video price without its trial balance. The Cloud API owns eligibility, batch accounting and reservations. The gateway keeps the existing token and model checks.

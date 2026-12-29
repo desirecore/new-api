@@ -101,3 +101,10 @@ channel.upstream_update_failed_channels: "失败渠道 ID（展示 {{.Shown}}/{{
 channel.upstream_update_more_omitted: "（其余 {{.Count}} 个已省略）"
 
 channel.notify_scheduled_subject: "渠道“{{.Name}}” (#{{.Id}}) 插件通知"
+
+gateway.failed: "这次请求未能完成。"
+gateway.interrupted: "回复中断，内容可能不完整。"
+gateway.context: "对话内容超出上下文长度限制。"
+gateway.too_large: "请求内容过大。"
+gateway.unavailable: "模型暂时不可用。"
+gateway.limited: "请求过于频繁，请稍后再试。"

@@ -50,15 +50,54 @@ func GetGroupEnabledModels(group string) []string {
 // IsModelConfiguredForGroups checks enabled and disabled channel abilities for
 // the requested model and its routing name.
 func IsModelConfiguredForGroups(groups []string, modelName string) (bool, error) {
+	var ability Ability
+	result := modelAbilitiesForGroups(groups, modelName).Select("channel_id").Limit(1).Find(&ability)
+	return result.RowsAffected > 0, result.Error
+}
+
+func modelAbilitiesForGroups(groups []string, modelName string) *gorm.DB {
 	names := []string{modelName}
 	if normalized := ratio_setting.RoutingMatchModelName(modelName); normalized != "" && normalized != modelName {
 		names = append(names, normalized)
 	}
-	var ability Ability
-	result := DB.Select("channel_id").
-		Where("? IN ? AND model IN ?", clause.Column{Name: "group"}, groups, names).
-		Limit(1).Find(&ability)
-	return result.RowsAffected > 0, result.Error
+	return DB.Where("? IN ? AND model IN ?", clause.Column{Name: "group"}, groups, names)
+}
+
+// DiagnoseChannelSupply is used only after an empty selection. Recheck the
+// authorized scope in the database so an unavailable cache or a failed
+// lookup cannot be presented as a model withdrawal. Never return keys.
+func DiagnoseChannelSupply(groups []string, modelName string, filters []dto.ChannelFilter) (configured, enabled, eligible int, err error) {
+	var rows []Ability
+	if err = modelAbilitiesForGroups(groups, modelName).Select("channel_id", "enabled").Find(&rows).Error; err != nil {
+		return
+	}
+	ids := make(map[int]bool, len(rows))
+	for _, row := range rows {
+		ids[row.ChannelId] = ids[row.ChannelId] || row.Enabled
+	}
+	configured = len(ids)
+	var active []int
+	for id, ok := range ids {
+		if ok {
+			active = append(active, id)
+		}
+	}
+	if len(active) == 0 {
+		return
+	}
+	channels, err := GetChannelsByIds(active)
+	if err != nil {
+		return
+	}
+	for _, ch := range channels {
+		if ch.Status == common.ChannelStatusEnabled {
+			enabled++
+			if ok, _ := ChannelSatisfiesFilters(ch, modelName, filters); ok {
+				eligible++
+			}
+		}
+	}
+	return
 }
 
 func GetEnabledModels() []string {
@@ -130,7 +169,10 @@ func GetChannel(
 	if err != nil {
 		return nil, err
 	}
-	abilities = filterAbilitiesByConstraints(abilities, model, filters)
+	abilities, err = filterAbilitiesByConstraints(abilities, model, filters)
+	if err != nil {
+		return nil, err
+	}
 	// Like the memory cache, retry with the routing name (for example without
 	// @ modifiers) when no channel serves the exact name.
 	if normalized := ratio_setting.RoutingMatchModelName(model); len(abilities) == 0 && normalized != "" && normalized != model {
@@ -138,7 +180,10 @@ func GetChannel(
 		if err != nil {
 			return nil, err
 		}
-		abilities = filterAbilitiesByConstraints(abilities, model, filters)
+		abilities, err = filterAbilitiesByConstraints(abilities, model, filters)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(abilities) > 0 {
 		priorities := make([]int64, 0)
@@ -187,11 +232,11 @@ func GetChannel(
 }
 
 // filterAbilitiesByConstraints applies the same ChannelSatisfiesFilters
-// predicate used by the memory-cache path. A failed channel lookup fails
-// closed when a task-plugin identity is required and fails open otherwise.
-func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters []dto.ChannelFilter) []Ability {
+// predicate used by the memory-cache path. Propagate lookup errors for
+// negotiated routes and keep the existing identity rules for other callers.
+func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters []dto.ChannelFilter) ([]Ability, error) {
 	if len(abilities) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	channelIds := make([]int, 0, len(abilities))
@@ -206,10 +251,13 @@ func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters
 
 	var channels []*Channel
 	if err := DB.Where("id IN ?", channelIds).Find(&channels).Error; err != nil {
-		if identityFilterRequiresKey(filters) {
-			return nil
+		if len(filtersByKind(filters, dto.FilterGatewayRoute)) > 0 {
+			return nil, err
 		}
-		return abilities
+		if identityFilterRequiresKey(filters) {
+			return nil, nil
+		}
+		return abilities, nil
 	}
 
 	channelsByID := make(map[int]*Channel, len(channels))
@@ -224,7 +272,7 @@ func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters
 			filtered = append(filtered, ability)
 		}
 	}
-	return filtered
+	return filtered, nil
 }
 
 func identityFilterRequiresKey(filters []dto.ChannelFilter) bool {
