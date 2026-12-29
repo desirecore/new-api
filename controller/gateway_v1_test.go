@@ -66,6 +66,7 @@ func TestGatewayV1DatabaseMatrix(t *testing.T) {
 			token := model.Token{UserId: user.Id, Key: "syntheticgateway", Group: "default", RemainQuota: 10000000, ExpiredTime: -1, Status: common.TokenStatusEnabled}
 			require.NoError(t, db.Create(&token).Error)
 			t.Setenv("DESIRECORE_GATEWAY_V1", "true")
+			t.Run("delivery", func(t *testing.T) { testGatewayDeliveryMatrix(t, db, token) })
 			var hitsA, hitsB atomic.Int32
 			var mode atomic.Value
 			mode.Store("reject")
