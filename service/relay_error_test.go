@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -387,4 +388,47 @@ func TestGatewayV1ConnectionRefusalAndRecovery(t *testing.T) {
 	active, cooling = route.available(now.Add(16*time.Second), false)
 	assert.Equal(t, []int{1, 2, 3}, active)
 	assert.Zero(t, cooling)
+}
+
+func TestGatewayV1CacheHintScope(t *testing.T) {
+	const block = `[{"type":"text","text":"ok","cache_control":{"type":"ephemeral"}}]`
+	const turn = `{"role":"user","content":` + block + `}`
+	const sdk = `{"model":"test","messages":[` + turn + `]}`
+	for _, tc := range []struct {
+		name, path, body string
+		plain, tools     bool
+	}{
+		{"plain", "/v1/messages?beta=true", sdk, true, false},
+		{"system", "/v1/messages", `{"model":"test","system":` + block + `,"messages":[` + turn + `]}`, true, false},
+		{"chat", "/v1/chat/completions", sdk, false, false},
+		{"responses", "/v1/responses", `{"model":"test","store":false,"input":[` + turn + `]}`, false, false},
+		{"unknown_block_key", "/v1/messages", strings.Replace(sdk, `"text":"ok"`, `"text":"ok","hidden":true`, 1), false, false},
+		{"duplicate_text", "/v1/messages", strings.Replace(sdk, `"text":"ok"`, `"text":"ok","text":"again"`, 1), false, false},
+		{"tool_definition", "/v1/messages", strings.Replace(sdk, `"messages":`, `"tools":[{"name":"test"}],"messages":`, 1), false, true},
+		{"tool_result", "/v1/messages", strings.Replace(sdk, `"type":"text"`, `"type":"tool_result"`, 1), false, true},
+		{"unknown_top_level", "/v1/messages", strings.Replace(sdk, `"messages":`, `"metadata":{},"messages":`, 1), false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			defer common.CleanupBodyStorage(c)
+			plain, tools := gatewayTextRequest(c, "test")
+			assert.Equal(t, tc.plain, plain)
+			assert.Equal(t, tc.tools, tools)
+		})
+	}
+}
+
+func TestGatewayV1OnlyBarePingsBypassUsageEstimation(t *testing.T) {
+	assert.True(t, IsGatewayMessagesPing(`{ "type": "ping" }`))
+	for _, data := range []string{
+		`{"type":"ping","usage":{"input_tokens":1}}`,
+		`{"type":"ping","type":"message_start"}`,
+		`{"type":"message_start","message":{"usage":{"input_tokens":10}}}`,
+		`{"type":"content_block_delta","delta":{"type":"thinking_delta"}}`,
+		`{"type":"content_block_start","content_block":{"type":"redacted_thinking"}}`,
+		`{"type":"message_stop"}`, `{"type":"unknown"}`, `{}`, `null`,
+	} {
+		assert.False(t, IsGatewayMessagesPing(data), data)
+	}
 }

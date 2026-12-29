@@ -129,21 +129,22 @@ func gatewayTextRequest(c *gin.Context, modelName string) (plain, tools bool) {
 	if err != nil || !gjson.ValidBytes(data) {
 		return false, true
 	}
-	body := gjson.ParseBytes(data)
-	if body.Get("model").String() != modelName {
+	body := gatewayObject(gjson.ParseBytes(data))
+	if body["model"].String() != modelName {
 		return false, true
 	}
-	plain = c.Request.URL.Path != "/v1/responses" || body.Get("store").Type == gjson.False
-	body.ForEach(func(k, v gjson.Result) bool {
-		switch k.String() {
+	messagesAPI := c.Request.URL.Path == "/v1/messages"
+	plain = c.Request.URL.Path != "/v1/responses" || body["store"].Type == gjson.False
+	for k, v := range body {
+		switch k {
 		case "model", "stream", "max_tokens", "max_completion_tokens", "max_output_tokens", "temperature", "top_p", "top_k", "stop", "stop_sequences", "stream_options":
 		case "instructions", "system":
-			if !textOnly(v) {
+			if !textOnly(v, messagesAPI && k == "system") {
 				plain = false
 			}
 		case "messages", "input":
-			if k.String() == "input" && v.Type == gjson.String {
-				return true
+			if k == "input" && v.Type == gjson.String {
+				continue
 			}
 			if !v.IsArray() || len(v.Array()) == 0 {
 				plain = false
@@ -153,7 +154,8 @@ func gatewayTextRequest(c *gin.Context, modelName string) (plain, tools bool) {
 				if role == "tool" || msg.Get("tool_calls").Exists() || msg.Get("function_call").Exists() {
 					tools = true
 				}
-				if (role != "user" && role != "assistant" && role != "system" && role != "developer") || !textOnly(msg.Get("content")) || len(msg.Map()) != 2 {
+				if (role != "user" && role != "assistant" && role != "system" && role != "developer") ||
+					len(gatewayObject(msg)) != 2 || !textOnly(msg.Get("content"), messagesAPI && k == "messages") {
 					plain = false
 				}
 				for _, block := range msg.Get("content").Array() {
@@ -171,12 +173,36 @@ func gatewayTextRequest(c *gin.Context, modelName string) (plain, tools bool) {
 		default:
 			plain = false
 		}
-		return true
-	})
-	return plain && !tools && (body.Get("messages").Exists() || body.Get("input").Exists()), tools
+	}
+	return plain && !tools && (body["messages"].Exists() || body["input"].Exists()), tools
 }
 
-func textOnly(content gjson.Result) bool {
+// A duplicate field can be interpreted differently by the SDK and relay.
+// Do not allow ambiguous objects into the replayable subset.
+func gatewayObject(obj gjson.Result) map[string]gjson.Result {
+	if !obj.IsObject() {
+		return nil
+	}
+	fields := make(map[string]gjson.Result)
+	obj.ForEach(func(key, value gjson.Result) bool {
+		if _, seen := fields[key.String()]; seen {
+			fields = nil
+			return false
+		}
+		fields[key.String()] = value
+		return true
+	})
+	return fields
+}
+
+// IsGatewayMessagesPing recognizes only a native bare heartbeat. Unknown
+// events or extra fields can contain billable output, tools or usage.
+func IsGatewayMessagesPing(data string) bool {
+	event := gatewayObject(gjson.Parse(data))
+	return len(event) == 1 && event["type"].String() == "ping"
+}
+
+func textOnly(content gjson.Result, allowCacheHint bool) bool {
 	if content.Type == gjson.String {
 		return true
 	}
@@ -184,12 +210,24 @@ func textOnly(content gjson.Result) bool {
 		return false
 	}
 	for _, block := range content.Array() {
-		switch block.Get("type").String() {
-		case "text", "input_text", "output_text":
-			if block.Get("text").Type != gjson.String || len(block.Map()) != 2 {
-				return false
-			}
-		default:
+		fields := gatewayObject(block)
+		kind := fields["type"].String()
+		if (kind != "text" && kind != "input_text" && kind != "output_text") || fields["text"].Type != gjson.String {
+			return false
+		}
+		if len(fields) == 2 {
+			continue
+		}
+		// Messages clients attach a temporary prompt cache hint to text.
+		// No stored conversation, tool, or extra block fields are permitted.
+		if !allowCacheHint || kind != "text" || len(fields) != 3 {
+			return false
+		}
+		hint := gatewayObject(fields["cache_control"])
+		if hint["type"].String() != "ephemeral" {
+			return false
+		}
+		if len(hint) != 1 && (len(hint) != 2 || (hint["ttl"].String() != "5m" && hint["ttl"].String() != "1h")) {
 			return false
 		}
 	}

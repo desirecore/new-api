@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -90,7 +91,17 @@ func TestGatewayV1DatabaseMatrix(t *testing.T) {
 				case "malformed":
 					_, _ = io.WriteString(w, `{"type":"error","error":{"message":"SYNTHETIC_PRIVATE"}}`)
 					return
-				case "sse_ok", "sse_cut", "sse_error", "sse_tool", "sse_ping":
+				case "sse_cancel":
+					w.Header().Set("Content-Type", "text/event-stream")
+					writeGatewaySSE(t, w, "sse_ping")
+					w.(http.Flusher).Flush()
+					select {
+					case <-r.Context().Done():
+					case <-time.After(5 * time.Second):
+						t.Error("gateway did not cancel upstream")
+					}
+					return
+				case "sse_ok", "sse_cut", "sse_error", "sse_tool", "sse_ping", "sse_usage", "sse_thinking", "sse_document":
 					w.Header().Set("Content-Type", "text/event-stream")
 					writeGatewaySSE(t, w, scenario)
 					return
@@ -172,6 +183,46 @@ func TestGatewayV1DatabaseMatrix(t *testing.T) {
 				})
 			}
 			common.MemoryCacheEnabled = false
+			// The Messages SDK turns a string user turn into an ephemeral text block.
+			const sdkRequest = `{"model":"gpt-4o-mini","messages":[{"role":"user","content":[{"type":"text","text":"hello","cache_control":%s}]}],"max_tokens":128,"stream":true}`
+			for _, tc := range []struct {
+				name, hint string
+				allowed    bool
+			}{
+				{"default", `{"type":"ephemeral"}`, true},
+				{"short", `{"type":"ephemeral","ttl":"5m"}`, true},
+				{"long", `{"type":"ephemeral","ttl":"1h"}`, true},
+				{"unknown_key", `{"type":"ephemeral","state":{}}`, false},
+				{"invalid_ttl", `{"type":"ephemeral","ttl":"24h"}`, false},
+				{"invalid_type", `{"type":"persistent"}`, false},
+				{"null", `null`, false},
+				{"duplicate_key", `{"type":"ephemeral","type":"persistent"}`, false},
+			} {
+				t.Run("sdk_cache_"+tc.name, func(t *testing.T) {
+					hitsA.Store(0)
+					hitsB.Store(0)
+					mode.Store("fallback_stream")
+					response := gatewayPost(t, gatewayRelayEngine(), "/v1/messages?beta=true", fmt.Sprintf(sdkRequest, tc.hint))
+					require.Equal(t, int32(1), hitsA.Load())
+					if !tc.allowed {
+						require.Equal(t, int32(0), hitsB.Load())
+						require.Equal(t, 429, response.Code)
+						assert.Equal(t, "upstream_rate_limited", gjson.Get(response.Body.String(), "desirecore.reason").String())
+						assert.Equal(t, "not_attempted", gjson.Get(response.Body.String(), "desirecore.fallback").String())
+						assert.Equal(t, "forbidden", gjson.Get(response.Body.String(), "desirecore.replay").String())
+						return
+					}
+					require.Equal(t, int32(1), hitsB.Load())
+					require.Equal(t, 200, response.Code)
+					assert.Contains(t, response.Body.String(), "event: message_stop")
+					assert.NotContains(t, response.Body.String(), "event: error")
+					var logs []model.Log
+					require.NoError(t, db.Where("request_id = ? AND type = ?", response.Header().Get(common.RequestIdKey), model.LogTypeConsume).Find(&logs).Error)
+					require.Len(t, logs, 1)
+					assert.Equal(t, 2, logs[0].ChannelId)
+					assert.JSONEq(t, `["1","2"]`, gjson.Get(logs[0].Other, "admin_info.use_channel").Raw)
+				})
+			}
 			stream := strings.Replace(gatewayText, `"max_tokens":16`, `"max_tokens":16,"stream":true`, 1)
 			tools := strings.Replace(gatewayText, `"max_tokens":16`, `"max_tokens":16,"tools":[{"name":"local","input_schema":{"type":"object"}}]`, 1)
 			for _, tc := range []struct {
@@ -196,6 +247,9 @@ func TestGatewayV1DatabaseMatrix(t *testing.T) {
 				{"sse_cut", config, stream, "stream_interrupted", "accepted", "incomplete", "not_attempted", 200, 1, 0},
 				{"sse_error", config, stream, "stream_interrupted", "accepted", "incomplete", "not_attempted", 200, 1, 0},
 				{"sse_tool", config, stream, "execution_unknown", "accepted", "unknown", "not_attempted", 200, 1, 0},
+				{"sse_usage", config, stream, "execution_unknown", "unknown", "unknown", "not_attempted", 200, 1, 0},
+				{"sse_thinking", config, stream, "stream_interrupted", "accepted", "incomplete", "not_attempted", 200, 1, 0},
+				{"sse_document", config, stream, "execution_unknown", "unknown", "unknown", "not_attempted", 200, 1, 0},
 				{"sse_ping", config, stream, "execution_unknown", "unknown", "unknown", "not_attempted", 200, 1, 0},
 			} {
 				t.Run(tc.mode, func(t *testing.T) {
@@ -205,7 +259,27 @@ func TestGatewayV1DatabaseMatrix(t *testing.T) {
 					hitsB.Store(0)
 					beforeUser, err := model.GetUserQuota(user.Id, true)
 					require.NoError(t, err)
+					beforeToken, err := model.GetTokenByKey(token.Key, true)
+					require.NoError(t, err)
 					response := gatewayPost(t, gatewayRelayEngine(), "/v1/messages", tc.body)
+					if strings.HasPrefix(tc.mode, "sse_") {
+						afterUser, err := model.GetUserQuota(user.Id, true)
+						require.NoError(t, err)
+						afterToken, err := model.GetTokenByKey(token.Key, true)
+						require.NoError(t, err)
+						var charges []model.Log
+						require.NoError(t, db.Where("request_id = ? AND type = ?", response.Header().Get(common.RequestIdKey), model.LogTypeConsume).Find(&charges).Error)
+						if tc.mode == "sse_ping" || tc.mode == "sse_error" {
+							assert.Empty(t, charges)
+							assert.Equal(t, beforeUser, afterUser)
+							assert.Equal(t, beforeToken.RemainQuota, afterToken.RemainQuota)
+						} else {
+							require.Len(t, charges, 1)
+							assert.Positive(t, charges[0].Quota)
+							assert.Equal(t, charges[0].Quota, beforeUser-afterUser)
+							assert.Equal(t, charges[0].Quota, beforeToken.RemainQuota-afterToken.RemainQuota)
+						}
+					}
 					assert.Equal(t, tc.a, hitsA.Load())
 					assert.Equal(t, tc.b, hitsB.Load())
 					require.Equal(t, tc.status, response.Code, response.Body.String())
@@ -237,6 +311,53 @@ func TestGatewayV1DatabaseMatrix(t *testing.T) {
 					}
 				})
 			}
+			t.Run("cancel_after_ping", func(t *testing.T) {
+				hitsA.Store(0)
+				hitsB.Store(0)
+				mode.Store("sse_cancel")
+				beforeUser, err := model.GetUserQuota(user.Id, true)
+				require.NoError(t, err)
+				beforeToken, err := model.GetTokenByKey(token.Key, true)
+				require.NoError(t, err)
+				engine := gatewayRelayEngine()
+				done := make(chan struct{})
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					defer close(done)
+					engine.ServeHTTP(w, req)
+				}))
+				defer server.Close()
+				ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+				defer cancel()
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/v1/messages", strings.NewReader(stream))
+				require.NoError(t, err)
+				req.Header.Set("Authorization", "Bearer syntheticgateway")
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-DesireCore-Error-Version", "1")
+				res, err := server.Client().Do(req)
+				require.NoError(t, err)
+				defer res.Body.Close()
+				require.Equal(t, 200, res.StatusCode)
+				_, err = io.ReadFull(res.Body, make([]byte, 1))
+				require.NoError(t, err)
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(3 * time.Second):
+					t.Fatal("gateway did not finish cancelled request")
+				}
+				require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, 2*time.Millisecond)
+				assert.Equal(t, int32(1), hitsA.Load())
+				assert.Zero(t, hitsB.Load())
+				afterUser, err := model.GetUserQuota(user.Id, true)
+				require.NoError(t, err)
+				afterToken, err := model.GetTokenByKey(token.Key, true)
+				require.NoError(t, err)
+				assert.Equal(t, beforeUser, afterUser)
+				assert.Equal(t, beforeToken.RemainQuota, afterToken.RemainQuota)
+				var charges int64
+				require.NoError(t, db.Model(&model.Log{}).Where("request_id = ? AND type = ?", res.Header.Get(common.RequestIdKey), model.LogTypeConsume).Count(&charges).Error)
+				assert.Zero(t, charges)
+			})
 			t.Run("strict_affinity", func(t *testing.T) {
 				hitsA.Store(0)
 				hitsB.Store(0)
@@ -336,6 +457,16 @@ func writeGatewaySSE(t *testing.T, w http.ResponseWriter, mode string) {
 		return
 	}
 	send(`{"type":"message_start","message":{"type":"message","role":"assistant","model":"gpt-4o-mini","id":"msg_test","content":[],"usage":{"input_tokens":100,"output_tokens":0},"desirecore":{"reason":"SYNTHETIC_PRIVATE"}}}`)
+	switch mode {
+	case "sse_usage":
+		return
+	case "sse_thinking":
+		send(`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"work"}}`)
+		return
+	case "sse_document":
+		send(`{"type":"content_block_start","index":0,"content_block":{"type":"document","source":{"type":"text","data":"example"}}}`)
+		return
+	}
 	if mode == "sse_tool" {
 		send(`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool_test","name":"local","input":{}}}`)
 		return
