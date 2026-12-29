@@ -4,12 +4,50 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/mimoasr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
 )
+
+// MiMoASRPolicy pins the same option for distribution, reservation and retries
+// even if the administrator changes the allowlist during the request.
+func MiMoASRPolicy(c *gin.Context) (mimoasr.Policy, error) {
+	const key = "mimo_asr_request_policy"
+	if v, ok := c.Get(key); ok {
+		return v.(mimoasr.Policy), nil
+	}
+	common.OptionMapRWMutex.RLock()
+	raw := common.OptionMap[mimoasr.Option]
+	common.OptionMapRWMutex.RUnlock()
+	p, err := mimoasr.ParsePolicy(raw)
+	if err == nil {
+		c.Set(key, p)
+	}
+	return p, err
+}
+
+// RestrictMiMoASRChannels applies the seconds policy before affinity, pins
+// and weighted selection. Off, shadow and non-pilot users retain token routing.
+func RestrictMiMoASRChannels(c *gin.Context) error {
+	p, err := MiMoASRPolicy(c)
+	if err != nil || !p.ChargesUser(common.GetContextKeyInt(c, constant.ContextKeyUserId)) {
+		return err
+	}
+	remaining := make(map[int]bool, len(p.Channels))
+	if p.Channel > 0 {
+		remaining[p.Channel] = true
+	}
+	for _, id := range p.Channels {
+		remaining[id] = true
+	}
+	GetChannelConstraints(c).AddFilter(hostdto.ChannelFilter{Kind: hostdto.FilterMiMoASR, RemainingASRChannels: remaining})
+	return nil
+}
 
 func mimoResult(info *relaycommon.RelayInfo) (int, string) {
 	if info.IsStream && (!info.StreamStatus.IsNormalEnd() || info.StreamStatus.HasErrors()) {
