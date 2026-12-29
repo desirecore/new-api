@@ -957,6 +957,8 @@ func TestBuildTieredTokenParams_ClaudeUnsplitCacheWrites(t *testing.T) {
 	}{
 		{"total without split", 0, 0, 10000, 0},
 		{"split missing part of total", 0, 4000, 6000, 4000},
+		{"overlapping split", 10000, 4000, 10000, 0},
+		{"negative split", -1, 4000, 10000, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			usage := &dto.Usage{
@@ -1025,6 +1027,83 @@ func TestBuildTieredTokenParams_UnpricedLongTTLCacheWrites(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tc.cost, cost)
 		})
+	}
+}
+
+func TestMixedCacheReadsAndWritesDoNotOverlap(t *testing.T) {
+	const pricing = `tier("base", p*2+c*10+cr*0.2+cc*2.5+cc1h*4+cc12h*5)`
+	for _, tc := range []struct {
+		name  string
+		usage dto.Usage
+		want  billingexpr.TokenParams
+	}{
+		{"Claude excludes reads and writes", dto.Usage{
+			UsageSemantic: "anthropic", PromptTokens: 100, ClaudeCacheCreation5mTokens: 200, ClaudeCacheCreation1hTokens: 300,
+			PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 400, CachedCreationTokens: 500},
+		}, billingexpr.TokenParams{P: 100, CR: 400, CC: 200, CC1h: 300, Len: 1000}},
+		{"OpenAI includes reads and writes", dto.Usage{
+			PromptTokens: 1000, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 400, CacheWriteTokens: 500, CacheWriteTokensDetails: &dto.CacheWriteTokenDetails{TTL30mTokens: 200, TTL12hTokens: 300}},
+		}, billingexpr.TokenParams{P: 100, CR: 400, CC: 200, CC12h: 300, Len: 1000}},
+		{"aggregate only", dto.Usage{
+			UsageSemantic: "anthropic", PromptTokens: 100, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 400, CachedCreationTokens: 500},
+		}, billingexpr.TokenParams{P: 100, CR: 400, CC: 500, Len: 1000}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := BuildTieredTokenParams(&tc.usage, tc.usage.UsageSemantic == "anthropic", billingexpr.UsedVars(pricing))
+			require.Equal(t, tc.want, params)
+		})
+	}
+}
+
+func TestCompatibleCacheWriteTTLSettlement(t *testing.T) {
+	const split = `tier("base", p*10+c*30+cr*0.5+cc*12.5+cc1h*20)`
+	for _, tc := range []struct {
+		name, expr, usage string
+		wantCost          float64
+	}{
+		{"chat subset", split, `{"cache_creation_input_tokens":600,"cache_write_tokens":600,"cache_creation":{"ephemeral_5m_input_tokens":400,"ephemeral_1h_input_tokens":200}}`, 10150},
+		{"responses subset", split, `{"cache_write_tokens":600,"cache_write_tokens_details":{"ttl_1h_tokens":200}}`, 10150},
+		{"unsplit", split, `{"cache_write_tokens":600}`, 8650},
+		{"conflict", split, `{"cache_write_tokens":600,"cache_write_tokens_details":{"ttl_1h_tokens":601}}`, 8650},
+		{"aggregate price", `tier("base", p*10+c*30+cr*0.5+cc*12.5)`, `{"cache_write_tokens":600,"cache_write_tokens_details":{"ttl_1h_tokens":200}}`, 8650},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			usage := dto.Usage{PromptTokens: 1000}
+			require.NoError(t, common.UnmarshalJsonStr(tc.usage, &usage.PromptTokensDetails))
+			usage.PromptTokensDetails.CachedTokens = 300
+			params := BuildTieredTokenParams(&usage, false, billingexpr.UsedVars(tc.expr))
+			assert.Equal(t, 1000.0, params.Len)
+			assert.Equal(t, 1000.0, params.P+params.CR+params.CC+params.CC1h)
+			ok, quota, result := TryTieredSettle(makeRelayInfo(tc.expr, 1, 1000, 0), params)
+			require.True(t, ok)
+			require.NotNil(t, result)
+			assert.Equal(t, tc.wantCost/2, float64(quota))
+		})
+	}
+}
+
+func TestDeliveredPixelsSettleOnceAtDeliveryTier(t *testing.T) {
+	const expr = `image_pixels >= 16600000 ? tier("delivered_4k", (p*15+img*10+c*25)*0.5) : image_pixels > 0 ? tier("delivered", p*15+img*10+c*25) : tier("fallback",p*15+img*10+c*25)`
+	for _, tc := range []struct {
+		pixels int64
+		tier   string
+		quota  int
+	}{
+		{0, "fallback", 17500},
+		{16599999, "delivered", 17500},
+		{16600000, "delivered_4k", 8750},
+	} {
+		info := makeRelayInfo(expr, 1, 1000, 1000)
+		info.BillingImagePixels = tc.pixels
+		params := billingexpr.TokenParams{P: 500, Img: 250, C: 1000}
+		ok, quota, result := TryTieredSettle(info, params)
+		require.True(t, ok)
+		require.NotNil(t, result)
+		assert.Equal(t, tc.quota, quota)
+		assert.Equal(t, tc.tier, result.MatchedTier)
+		log := model.NewLogOther()
+		InjectTieredBillingInfo(log, info, result)
+		assert.Equal(t, tc.pixels, log.Snapshot()["image_pixels"])
 	}
 }
 

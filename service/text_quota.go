@@ -459,6 +459,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		extraContent = append(extraContent, common.NewMessage("Upstream returned no usage, so nothing was charged (possibly an upstream timeout)"))
 		logger.LogError(ctx, common.LogText("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, summary.ModelName, relayInfo.FinalPreConsumedQuota))
 	} else {
+		summary.Quota = AuthorizeVideoSettlement(ctx, relayInfo, summary.Quota)
 		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, summary.Quota)
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, summary.Quota)
 	}
@@ -536,10 +537,19 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		other.SetPublic("input_tokens_total", billingUsage.InputTokens)
 	}
 	if tieredBillingApplied {
+		if tieredResult != nil && billingUsage != nil && !summary.IsClaudeUsageSemantic {
+			if written1h := billingUsage.PromptTokensDetails.CacheWrite1hTokens(); written1h > 0 {
+				other.SetPublic("cache_creation_tokens_1h", written1h)
+			}
+		}
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 
 	}
 
+	if relayInfo.VideoReservationID != "" {
+		MarkVideoCharge(other, relayInfo.VideoReservationID)
+	}
+	annotateMiMoASRShadow(relayInfo, other, summary.Quota)
 	attachQuotaSaturation(ctx, relayInfo, other)
 
 	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{

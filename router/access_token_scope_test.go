@@ -24,6 +24,10 @@ import (
 // accessTokenExemptRoutes are /api routes that never reach dashboard
 // authentication, so a personal access token has no rule to satisfy there.
 var accessTokenExemptRoutes = []string{
+	// The pricing service uses a dedicated credential and rejects dashboard tokens.
+	"GET /api/internal/model_pricing",
+	"PATCH /api/internal/model_pricing",
+
 	// Anonymous pages and setup.
 	"GET /api/setup",
 	"POST /api/setup",
@@ -143,6 +147,23 @@ func TestAccessTokenRouteRulesCoverEveryDashboardRoute(t *testing.T) {
 		require.True(t, ok, key)
 		assert.Equal(t, "scope", rule.Kind(), key)
 		assert.Equal(t, service.AccessTokenScopeOf(permission), rule.Scope(), key)
+	}
+}
+
+func TestInternalModelPricingRejectsDashboardCredentials(t *testing.T) {
+	t.Setenv("DESIRECORE_MODEL_PRICING_TOKEN", strings.Repeat("s", 64))
+	t.Setenv("DESIRECORE_MODEL_PRICING_EXPIRES_AT", "2099-01-01T00:00:00Z")
+	t.Setenv("DESIRECORE_MODEL_PRICING_MODELS", "scope-a")
+	engine := newAccessTokenScopeTestEngine(t)
+	for _, method := range []string{"GET", "PATCH"} {
+		req := httptest.NewRequest(method, "/api/internal/model_pricing", nil)
+		req.RemoteAddr = "127.0.0.1:3001"
+		req.Header.Set("Authorization", "Bearer "+model.AccessTokenPrefix+strings.Repeat("t", 43))
+		req.Header.Set("New-Api-User", "1")
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, req)
+		assert.Equal(t, http.StatusUnauthorized, recorder.Code)
+		assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
 	}
 }
 

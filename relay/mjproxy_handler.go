@@ -283,6 +283,7 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 			"action":      constant.MjActionSwapFace,
 		})}
 		other := service.GenerateMjOtherInfo(info, priceData)
+		other.SetPublic("task_id", midjourneyTask.MjId)
 		service.AppendRelayLogAdminInfo(c, info, other)
 		model.RecordConsumeLog(c, info.UserId, model.RecordConsumeLogParams{
 			ChannelId: billingChannelId,
@@ -550,6 +551,20 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		}
 	}
 
+	// MJ bills only after the upstream accepts the job and it is persisted.
+	// Hold the fixed price first, then release on every uncharged exit.
+	billingApplied := false
+	if relayInfo.VideoPolicy && consumeQuota && priceData.Quota > 0 {
+		if denied := service.ReserveVideoQuota(c.Request.Context(), relayInfo.UserId, &relayInfo.VideoReservationID, priceData.Quota, i18n.StatedLang(c)); denied != nil {
+			c.AbortWithStatusJSON(denied.StatusCode, gin.H{"error": denied.ToOpenAIError()})
+			return nil
+		}
+		defer func() {
+			if !billingApplied {
+				service.ReleaseVideoQuota(relayInfo.UserId, relayInfo.VideoReservationID)
+			}
+		}()
+	}
 	service.RequestPolicy(c).BeginAttempt(&model.Channel{Id: c.GetInt("channel_id")}, relayInfo.UsingGroup)
 	midjResponseWithStatus, responseBody, err := service.DoMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
 	accepted := service.RecordMidjourneyPolicyResponse(c, midjResponseWithStatus, err)
@@ -645,9 +660,13 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 			Description: "insert_midjourney_task_failed",
 		}
 	}
-	billingApplied, billingErr := service.SettleMidjourneyTaskBilling(relayInfo, midjourneyTask, billingPrepared)
+	billingApplied, billingErr = service.SettleMidjourneyTaskBilling(relayInfo, midjourneyTask, billingPrepared)
 	if billingErr != nil {
 		common.SysLog(common.LogText("error settling Midjourney quota: %s", billingErr.Error()))
+	}
+	if billingPrepared && !billingApplied && relayInfo.VideoReservationID != "" {
+		logger.LogError(c, common.LogText("unbilled Midjourney video requires reconciliation (user=%d task=%d quota=%d reservation=%s)",
+			relayInfo.UserId, midjourneyTask.Id, priceData.Quota, relayInfo.VideoReservationID))
 	}
 	if accepted {
 		service.MarkRequestPolicySuccess(c, nil)
@@ -662,6 +681,10 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 			"id":          midjResponse.Result,
 		})}
 		other := service.GenerateMjOtherInfo(relayInfo, priceData)
+		other.SetPublic("task_id", midjourneyTask.MjId)
+		if relayInfo.VideoReservationID != "" {
+			service.MarkVideoCharge(other, relayInfo.VideoReservationID)
+		}
 		service.AppendRelayLogAdminInfo(c, relayInfo, other)
 		model.RecordConsumeLog(c, relayInfo.UserId, model.RecordConsumeLogParams{
 			ChannelId: billingChannelId,

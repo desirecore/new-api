@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -51,6 +52,10 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		return nil
 	}
 	delta := actualQuota - s.preConsumedQuota
+	if s.videoWallet() && (actualQuota < 0 || delta > 0) {
+		// A delivered request may only be charged up to its approved hold.
+		return errors.New("video settlement is outside the reserved wallet amount")
+	}
 	if delta == 0 {
 		s.settled = true
 		return nil
@@ -61,6 +66,9 @@ func (s *BillingSession) Settle(actualQuota int) error {
 			return err
 		}
 		s.fundingSettled = true
+		if actualQuota == 0 && s.videoWallet() {
+			s.releaseVideoReservation()
+		}
 	}
 	// 2) 调整令牌额度
 	var tokenErr error
@@ -81,6 +89,13 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		s.relayInfo.SubscriptionPostDelta += int64(delta)
 	}
 	s.settled = true
+	if tokenErr != nil && s.videoWallet() {
+		// The wallet already committed. Returning a submission error here
+		// would skip its consumption log and strand the external hold.
+		common.SysError(common.LogText("video wallet settled, token adjustment requires reconciliation (user=%d token=%d delta=%d charged=%d reservation=%s)",
+			s.relayInfo.UserId, s.relayInfo.TokenId, delta, actualQuota, s.relayInfo.VideoReservationID))
+		return nil
+	}
 	return tokenErr
 }
 
@@ -108,11 +123,15 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	extraReserved := s.extraReserved
 	subscriptionId := s.relayInfo.SubscriptionId
 	funding := s.funding
+	videoReservationID := s.relayInfo.VideoReservationID
+	userID := s.relayInfo.UserId
 
 	gopool.Go(func() {
 		// 1) 退还资金来源
 		if err := funding.Refund(); err != nil {
 			common.SysLog(common.LogText("error refunding billing source: %s", err.Error()))
+		} else if videoReservationID != "" {
+			ReleaseVideoQuota(userID, videoReservationID)
 		}
 		if extraReserved > 0 && funding.Source() == BillingSourceSubscription && subscriptionId > 0 {
 			if err := model.PostConsumeUserSubscriptionDelta(subscriptionId, -int64(extraReserved)); err != nil {
@@ -181,6 +200,15 @@ func (s *BillingSession) reserve(targetQuota int, requireAvailableQuota bool) er
 		return nil
 	}
 
+	if s.videoWallet() {
+		requireAvailableQuota = true
+		if denied := ReserveVideoQuota(context.Background(), s.relayInfo.UserId, &s.relayInfo.VideoReservationID, targetQuota, s.lang); denied != nil {
+			return denied
+		}
+		// A retry may already have a funded hold. It stays in place until
+		// the one submission is settled or refunded in full.
+		defer s.releaseUnfundedVideoReservation()
+	}
 	if err := s.reserveFunding(delta, requireAvailableQuota); err != nil {
 		return err
 	}
@@ -215,6 +243,13 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 		logger.LogInfo(c, common.LogText("user %d has enough quota, trusted without pre-consume (funding=%s)", s.relayInfo.UserId, s.funding.Source()))
 	} else if effectiveQuota > 0 {
 		logger.LogInfo(c, common.LogText("user %d needs pre-consume %s (funding=%s)", s.relayInfo.UserId, logger.FormatQuota(effectiveQuota), s.funding.Source()))
+	}
+
+	if s.videoWallet() && effectiveQuota > 0 {
+		if denied := ReserveVideoQuota(c.Request.Context(), s.relayInfo.UserId, &s.relayInfo.VideoReservationID, effectiveQuota, s.lang); denied != nil {
+			return denied
+		}
+		defer s.releaseUnfundedVideoReservation()
 	}
 
 	// ---- 1) 预扣令牌额度 ----
@@ -259,6 +294,21 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 	s.syncRelayInfo()
 
 	return nil
+}
+
+func (s *BillingSession) videoWallet() bool {
+	return s.relayInfo != nil && s.relayInfo.VideoPolicy && s.funding.Source() == BillingSourceWallet
+}
+
+func (s *BillingSession) releaseVideoReservation() {
+	ReleaseVideoQuota(s.relayInfo.UserId, s.relayInfo.VideoReservationID)
+	s.relayInfo.VideoReservationID = ""
+}
+
+func (s *BillingSession) releaseUnfundedVideoReservation() {
+	if s.preConsumedQuota == 0 {
+		s.releaseVideoReservation()
+	}
 }
 
 func (s *BillingSession) reserveFunding(delta int, requireAvailableQuota bool) error {
@@ -328,7 +378,7 @@ func (s *BillingSession) reserveToken(delta int) error {
 // shouldTrust 统一信任额度检查，适用于钱包和订阅。
 func (s *BillingSession) shouldTrust(c *gin.Context) bool {
 	// 异步任务（ForcePreConsume=true）必须预扣全额，不允许信任旁路
-	if s.relayInfo.ForcePreConsume {
+	if s.relayInfo.ForcePreConsume || s.videoWallet() {
 		return false
 	}
 

@@ -1,6 +1,9 @@
 // Protocol capabilities, not prices. Keep defaults and validation shared by
 // native requests, compatibility protocols, and submission billing facts.
 const WAN_MODELS = {
+  // HappyWan shares the all-in-one ratios and smart duration. Only accept
+  // text until reservations also cover the duration of reference videos.
+  happywan: { kind: "all", textOnly: true, resolutions: ["480P", "720P", "1080P"], defaultResolution: "1080P", maxDuration: 45 },
   "wan3.0-video": { kind: "all", resolutions: ["480P", "720P", "1080P"], defaultResolution: "1080P", maxDuration: 30 },
   "wan3.0-video-prime": { kind: "all", resolutions: ["480P", "720P", "1080P"], defaultResolution: "1080P", maxDuration: 30 },
   "wan2.7-t2v": { kind: "t2v", resolutions: ["720P", "1080P"], defaultResolution: "1080P", maxDuration: 15 },
@@ -219,14 +222,15 @@ export const meta = {
   name: "Alibaba Bailian",
   icon: "Bailian.Color",
   description: {
-    en: "Alibaba Cloud Bailian image and video generation (Wan, Qwen-Image, Z-Image)",
-    zh: "阿里云百炼图片与视频生成（万相、千问图像、Z-Image）",
+    en: "Bailian image and video generation (Wan, HappyWan text-to-video, Qwen, Z-Image)",
+    zh: "百炼图片与视频生成（万相、HappyWan 文生视频、千问、Z-Image）",
   },
-  version: "1.5.0",
+  version: "1.6.0",
   author: { name: "QuantumNous" },
   channelTypes: [17],
   // Literal metadata also supports the dashboard's static script preview.
   models: [
+    "happywan",
     "wan3.0-video",
     "wan3.0-video-prime",
     "wan2.7-t2v",
@@ -788,9 +792,9 @@ function objectValue(value, name) {
   return value;
 }
 
-// Decoders fold wan3.0's "-1 = smart duration" sentinel, wherever the client
+// Decoders fold the "-1 = smart duration" sentinel, wherever the client
 // put it, into one boolean marker; convert sends -1 upstream and extractUsage
-// reserves 30 seconds, the longest wan3.0 output, for it.
+// reserves the model's longest output for it.
 function normalizeRequest(value) {
   const req = Object.assign({}, value);
   const metadata = objectValue(req.metadata, "metadata");
@@ -864,7 +868,7 @@ function convert(ctx) {
   if (image && input.img_url === undefined) input.img_url = image;
   Object.assign(input, objectValue(metadata.input, "metadata.input"));
   const nativeParameters = objectValue(metadata.parameters, "metadata.parameters");
-  const parameters = profile.kind === "speech" ? {} : { prompt_extend: true };
+  const parameters = profile.kind === "speech" || profile.textOnly ? {} : { prompt_extend: true };
   for (const key of ["resolution", "ratio", "prompt_extend", "watermark", "audio", "seed", "shot_type"]) {
     if (req[key] !== undefined) parameters[key] = req[key];
   }
@@ -907,7 +911,7 @@ function convert(ctx) {
   if (rawDuration != null && ((typeof rawDuration !== "number" && typeof rawDuration !== "string") || String(rawDuration).trim() === ""))
     throw new Error("duration must be a number");
   const duration = rawDuration == null ? 5 : Number(rawDuration);
-  if (duration === -1 && profile.kind !== "all") throw new Error("duration -1 (smart duration) is only supported by wan3.0 models");
+  if (duration === -1 && profile.kind !== "all") throw new Error("duration -1 (smart duration) is only supported by wan3.0 and happywan models");
   if (profile.kind === "speech") {
     if (rawDuration != null && (!Number.isFinite(duration) || duration <= 0 || duration >= 20))
       throw new Error("wan2.2-s2v duration must be positive and less than 20 seconds; output follows the audio");
@@ -921,7 +925,17 @@ function convert(ctx) {
     parameters.duration = duration;
   }
 
-  if (profile.kind === "media" || profile.kind === "all") {
+  if (profile.textOnly) {
+    if (typeof input.prompt !== "string" || !input.prompt.trim()) throw new Error("happywan requires a text prompt");
+    const mode = parameters.reference_task_type ?? req.reference_task_type ?? "auto";
+    if (mode !== "auto" || Object.keys(input).some((key) => key !== "prompt") || nativeRequest(ctx)?.service === "image2video")
+      throw new Error("happywan currently supports text-to-video only");
+    parameters.reference_task_type = mode;
+    for (const key of Object.keys(parameters)) {
+      if (!["reference_task_type", "resolution", "ratio", "duration", "audio", "watermark"].includes(key))
+        throw new Error("unsupported happywan parameter: " + key);
+    }
+  } else if (profile.kind === "media" || profile.kind === "all") {
     if (input.media !== undefined && !Array.isArray(input.media)) throw new Error("input.media must be an array");
     if (!input.media || input.media.length === 0) {
       input.media = [];
@@ -977,6 +991,7 @@ function convert(ctx) {
 function resolutionRatio(body) {
   const resolution = body.parameters.size ? videoSize(body.parameters.size).resolution : body.parameters.resolution;
   const ratios = {
+    happywan: { "480P": 1, "720P": 2, "1080P": 4 },
     "wan3.0-video": { "480P": 1, "720P": 2, "1080P": 4 },
     "wan3.0-video-prime": { "480P": 1, "720P": 2, "1080P": 4 },
     "wan2.6-i2v": { "720P": 1, "1080P": 1 / 0.6 },
@@ -1193,13 +1208,13 @@ export function extractUsage(ctx) {
     return estimate;
   }
   const body = convert(ctx);
-  const kind = modelProfile(body.model).kind;
+  const profile = modelProfile(body.model);
   const hasVideo = (body.input.media || []).some(function (media) {
     return media.type === "reference_video";
   });
   let seconds = body.parameters.duration;
-  if (kind === "speech") seconds = 20;
-  else if (kind === "all" && (hasVideo || seconds === -1)) seconds = 30;
+  if (profile.kind === "speech") seconds = 20;
+  else if (profile.kind === "all" && (hasVideo || seconds === -1)) seconds = profile.maxDuration;
   if (ctx.usagePurpose === "billing_ratios") {
     const ratios = { seconds: seconds };
     const resolution = resolutionRatio(body);
@@ -1228,7 +1243,12 @@ export function extractUsageOnComplete(task, taskResult, body) {
   const usage = (body && body.usage) || {};
   const facts = {};
   const model = modelKey(task && (task.upstreamModel || task.model));
-  if (model === "wan3.0-video" || model === "wan3.0-video-prime" || (!model && usage.input_video_duration != null)) {
+  if (model === "happywan") {
+    // HappyWan reports the total in duration. For text-only submissions
+    // output_video_duration is equivalent. Keep the estimate on invalid data.
+    const seconds = usage.duration ?? usage.output_video_duration;
+    if (typeof seconds === "number" && seconds >= 2 && seconds <= WAN_MODELS.happywan.maxDuration) facts.seconds = seconds;
+  } else if (model === "wan3.0-video" || model === "wan3.0-video-prime" || (!model && usage.input_video_duration != null)) {
     const inputSeconds = usage.input_video_duration;
     const outputSeconds = usage.output_video_duration ?? usage.duration;
     // Partial Wan3 statistics cannot establish the total billable duration.
@@ -1275,7 +1295,10 @@ export function parseTaskResult(ctx, body) {
       }
       return { status: "SUCCESS", url: images[0].image };
     }
-    return { status: "SUCCESS", url: videoURL(body) };
+    const url = videoURL(body);
+    if (!url && modelKey(ctx.upstreamModel || ctx.model) === "happywan")
+      return { status: "UNKNOWN", reason: "happywan completed without a video URL" };
+    return { status: "SUCCESS", url: url };
   }
   if (["FAILED", "CANCELED", "UNKNOWN"].includes(output.task_status)) {
     let reason = body.message || "";

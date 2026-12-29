@@ -13,6 +13,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestChatToResponsesServiceTier(t *testing.T) {
+	for _, tier := range []string{"ultrafast", "priority", "default", "auto", "provider-future"} {
+		t.Run(tier, func(t *testing.T) {
+			req := &dto.GeneralOpenAIRequest{Model: "gpt-test", ServiceTier: json.RawMessage(`"` + tier + `"`)}
+			got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), req)
+			require.NoError(t, err)
+			assert.Equal(t, tier, got.ServiceTier)
+		})
+	}
+
+	for _, raw := range []json.RawMessage{nil, json.RawMessage("null")} {
+		got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), &dto.GeneralOpenAIRequest{
+			Model: "gpt-test", ServiceTier: raw,
+		})
+		require.NoError(t, err)
+		assert.Empty(t, got.ServiceTier)
+	}
+
+	_, err := ChatCompletionsRequestToResponsesRequest(context.Background(), &dto.GeneralOpenAIRequest{
+		Model: "gpt-test", ServiceTier: json.RawMessage(`{"tier":"ultrafast"}`),
+	})
+	require.ErrorContains(t, err, "service_tier")
+}
+
 func TestChatCompletionsRequestToResponsesRequestInstructionsAndTools(t *testing.T) {
 	req := &dto.GeneralOpenAIRequest{
 		Model: "gpt-test",

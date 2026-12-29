@@ -11,6 +11,37 @@ This fork is maintained as a customized product based on official upstream. Dedi
 - Keep local customization distinct from urgent temporary patches. Only temporary patches require entries in `docs/patches.md`; permanent local features do not need an expected official replacement.
 - Upstream synchronization must preserve intentional local behavior. Resolve conflicts by comparing both implementations, integrating relevant upstream fixes, and retaining the required local differences.
 
+## DesireCore trial video access
+
+Video generation may use only eligible, non-trial credits, including paid and promotional credits. A mixed wallet must cover the full video price without its trial balance. The Cloud API owns eligibility, batch accounting and reservations. The gateway keeps the existing token and model checks.
+
+1. Deploy the Cloud API policy endpoint, ledger migrations and usage-log reader before the gateway. Provision a dedicated shared secret of at least 32 characters. Keep the endpoint internal. Use HTTPS, or loopback or a protected `*.svc.cluster.local` service network with transport encryption.
+2. Set `DESIRECORE_VIDEO_POLICY_URL` to the full internal URL ending in `/api/internal/video-access` and inject `DESIRECORE_VIDEO_POLICY_TOKEN` from the secret store on every gateway replica. Leave both unset only for deployments without this feature. Enable consumption logs on every replica and check that the Cloud API reads both charges and refunds. Review custom models and aliases before routing traffic. For models without an `openai_video` declaration and ambiguous channel mappings, list every public video name in `DESIRECORE_VIDEO_MODELS` (comma-separated, case-insensitive exact names).
+3. Verify each replica can reach the policy endpoint. Using an existing user token, verify a trial-only request returns HTTP 403 with `error.code=trial_video_disabled` before a job or charge is created. Verify the same rejection when only the combined trial and regular balance would cover the price. Verify a wallet with sufficient promotional or paid funds can generate a video, that only eligible funds are charged and that the reservation closes on log ingestion. Check a failed submission releases its hold and a later refund is credited once. Check image generation and fetching existing jobs remain available. Set `DESIRECORE_TRIAL_ISSUANCE_ENABLED=true` on the Cloud API only after all replicas pass. Leave it disabled during rollout. It controls new trial bindings only.
+4. Before rollback, suspend new trial issuance. Keep the gateway policy and ledger reader active until all trial balances and in-flight video reservations have been reconciled. Remove gateway configuration before retiring the endpoint.
+
+The gateway posts the authenticated numeric `newapiUserId` with a separate bearer credential and never forwards the client's body or credentials. It checks each video submission, including remix, Midjourney video, registered plugin models and Responses WebSocket creates. It never follows redirects. Incomplete configuration, timeouts (2 seconds), non-200 responses, oversized responses (over 1 KiB), and invalid decisions return HTTP 503 with `video_policy_unavailable` for video submissions only. An HTTP 200 decision must be `{"allowed":true}`, `{"allowed":false,"reason":"trial_video_disabled"}` or `{"allowed":false,"reason":"insufficient_quota"}`. The last response preserves the standard `insufficient_user_quota` error for an ordinary shortfall.
+
+Each policy operation uses the same endpoint.
+
+- Check access with only `newapiUserId` before selecting a channel.
+- Before a wallet charge, add `operation: "reserve"`, a fresh gateway-generated UUID in `reservationId` and two amounts in gateway quota units. `targetQuota` is the positive amount required for the charge. `walletQuota` is the current server-side wallet balance, including any debit from an earlier attempt, before applying the new charge. A wallet read failure blocks the reservation. A more expensive retry raises the same reservation to the larger target. A reservation does not authorize spending trial credits.
+- If the request fails before charging, the result costs zero or the initial reservation response is inconclusive, send `operation: "release"` with the same user and ID, omitting the amount. A release must be idempotent. Reconcile failed releases from the gateway's operational logs.
+- Successful wallet charges carry `other.video_charge=true` and `other.video_reservation_id` in the consumption log. The Cloud API closes the full reservation and posts the actual charge as one ledger transaction. A later positive task adjustment reserves only the difference under a fresh UUID. Refunds carry the video flag and task ID. If an increase cannot be authorized after upstream acceptance, the gateway retains the secured amount and reports the unpaid difference for reconciliation. Check unresolved holds against actual tasks and logs before releasing them. For an initial plugin submission the original reservation UUID remains in the stored task billing context. A token adjustment failure after wallet settlement requires token reconciliation and leaves the wallet event intact. If log insertion fails, use the gateway alert with the user, task, reservation and settled amount to reconcile the ledger.
+
+After upstream sync, run `go test ./middleware ./controller ./service ./relay ./relay/common ./router ./i18n ./model -count=1` and verify new video entry points authorize before routing and before payment. Run `TestVideoWalletTaskSettlement` and `TestVideoTaskWalletSettlement` on SQLite, MySQL and PostgreSQL using the existing task database test settings.
+
+## DC Jev decision routing
+
+The domestic gateway can expose `dc-jev` on `POST /v1/systemone` with the optional [dcjev plugin](../plugins/optional/dcjev/plugin.js). It uses the existing task API, billing engine and channel retry policy. No host migration or change to the original TypeSafe and domestic model routes is required.
+
+1. Install the plugin on the domestic gateway only. Apply the tiered billing expression for `dc-jev` from [deployment.json](../plugins/optional/dcjev/deployment.json). The file contains channel settings without credentials. It is also the fixture for `go test ./controller -run '^TestDCJevNativeFailover$' -count=1`.
+2. Create four dedicated channels with the same groups as the existing Jev route. Use each original channel's own credential. Set the only model to `dc-jev`, leave model mapping empty and bind only `dcjev`. The three direct vendor channels use type 61. The type 60 channel uses the task extension for the existing G gateway. Keep automatic channel disabling off for these copies so the priority list stays stable during retries.
+3. In descending priority the plugin calls SiliconFlow Kev-4b, Doubao Seed Lite, Ant LingDT 27B and TypeSafe Jev via G. Check that three retries are already available. The host handles retryable failures such as 429 and 503. A valid refusal or low confidence completes the request. The domestic retry policy stops on 400, 408, 504 and 524. Only the successful provider's input counts toward settlement. Wallet admission still needs positive credit for the free tier and enough for a reservation on a paid tier.
+4. Verify the four success paths, final answer model `dc-jev`, usage, refunds and the original routes before publishing the account model. Publish **DC Jev** as a decision-only model with protocol `system-one` and path `/systemone` relative to the account API base ending in `/v1`. Use the same audience as the existing Jev model. Do not advertise a guaranteed zero price.
+
+To roll back, withdraw the catalog entry first and then disable only the four dedicated channels and the optional plugin after requests drain. Leave the original channels, credentials, group settings and global retry policy unchanged.
+
 ## Branch Roles
 
 - `upstream/main`: clean official upstream mirror. Sync official upstream only. Do not set it as the product default.
@@ -173,3 +204,18 @@ The GitHub Release publishes `UPGRADE.md`, `release-metadata.json`, and `SHA256S
 Use the workflow from the release branch or product branch explicitly; the workflow's source-ref input is distinct from the dispatch ref. Protect the product branch with required backend, frontend, and database checks, and use PRs for later changes. Keep upstream workflows for provenance and compatibility; their tag filters exclude desirecore release tags to prevent duplicate publication.
 
 For the rc.45 release, see its [historical upgrade instructions](releases/v1.0.0-rc.45-desirecore.1.md).
+
+### MiMo ASR seconds
+
+The `MiMoASRBilling` option is absent by default. Only native, non-playground Chat requests for `mimo-v2.5-asr` with unchanged billing identity participate. Keep existing token pricing available for shadow and rollback. Use the actual channel ID and local price per hour, in the currency corresponding to one quota unit. These illustrative IDs must be replaced.
+
+| Scope | Option JSON |
+| --- | --- |
+| Legacy | `{"mode":"off"}` |
+| Legacy charge with admin-only comparison | `{"mode":"shadow","channel_id":1,"price_per_hour":0.5}` |
+| One pilot, shadow for others | `{"mode":"seconds","channel_id":1,"price_per_hour":0.5,"pilot_user_id":2}` |
+| All eligible users | `{"mode":"seconds","channel_id":1,"price_per_hour":0.5,"all_users":true}` |
+
+After each reload, verify [the rollout checks](releases/v1.0.0-rc.52-desirecore.5.md) on fresh requests. The reservation freezes the policy and uses the duration of one inline MP3/WAV rounded up plus one second. The provider can report an additional second near audio frame boundaries. Only a completed response with consistent positive integer `usage.seconds` within that bound settles. Repeated cumulative SSE snapshots count once. Missing or invalid evidence releases the reservation and emits an error. No token fallback applies to a seconds reservation. The final quota is rounded once per request after multiplying seconds, hourly price, group ratio and quota per unit and dividing by 3600.
+
+Preserve the pre-reservation hook, channel retry reset, raw JSON and SSE observation before DTO conversion and exclusive settlement on upstream merges. Shadow results live only under `admin_info.mimo_asr`. Seconds logs retain the original token counts for diagnostics and publish `asr_duration_seconds`, `asr_input_ms`, `asr_price_per_hour` and `asr_billing_unit`. No extra consumption record is generated.

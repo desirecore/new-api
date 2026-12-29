@@ -327,6 +327,21 @@ export interface TieredBillingSummary {
   }>
 }
 
+// TTL details are subsets. Older logs may contain the split alone, while
+// compatible APIs may only identify the long-lived part of the total.
+export function cacheWriteTotal(
+  other: LogOtherData | null | undefined
+): number {
+  if (!other) return 0
+  return Math.max(
+    other.cache_write_tokens ?? 0,
+    other.cache_creation_tokens ?? 0,
+    (other.cache_creation_tokens_5m ?? 0) +
+      (other.cache_creation_tokens_1h ?? 0),
+    other.cache_creation_tokens_12h ?? 0
+  )
+}
+
 /**
  * Whether the request payload reports any cache-related token usage. Used to
  * suppress cache pricing rows from the tiered breakdown when the request did
@@ -339,10 +354,7 @@ export function hasAnyCacheTokens(
   return (
     (other.cache_tokens || 0) > 0 ||
     (other.image_cache_tokens || 0) > 0 ||
-    (other.cache_creation_tokens || 0) > 0 ||
-    (other.cache_creation_tokens_5m || 0) > 0 ||
-    (other.cache_creation_tokens_1h || 0) > 0 ||
-    (other.cache_creation_tokens_12h || 0) > 0
+    cacheWriteTotal(other) > 0
   )
 }
 

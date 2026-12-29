@@ -765,6 +765,11 @@ func executeTaskSubmissionWith(
 		return nil, service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
 	}
 
+	if relayInfo.VideoPolicy {
+		result.Quota = service.AuthorizeVideoSettlement(c, relayInfo, result.Quota)
+		relayInfo.PriceData.Quota = result.Quota
+	}
+
 	// Reserve any submit-time upward billing adjustment before persistence.
 	// This keeps insertion failures fully refundable while ensuring settlement
 	// after the barrier normally has a zero positive delta. A relayed event
@@ -798,13 +803,15 @@ func executeTaskSubmissionWith(
 	task.PrivateData.TokenId = relayInfo.TokenId
 	task.PrivateData.NodeName = common.NodeName
 	task.PrivateData.BillingContext = &model.TaskBillingContext{
-		ModelPrice:      relayInfo.PriceData.ModelPrice,
-		GroupRatio:      relayInfo.PriceData.GroupRatioInfo.GroupRatio,
-		ModelRatio:      relayInfo.PriceData.ModelRatio,
-		OtherRatios:     relayInfo.PriceData.OtherRatios(),
-		OriginModelName: relayInfo.OriginModelName,
-		PerCallBilling:  common.StringsContains(constant.TaskPricePatches, relayInfo.OriginModelName) || relayInfo.PriceData.UsePrice,
-		TieredSnapshot:  relayInfo.TieredBillingSnapshot,
+		VideoCharge:        relayInfo.VideoPolicy && relayInfo.BillingSource != service.BillingSourceSubscription,
+		VideoReservationID: relayInfo.VideoReservationID,
+		ModelPrice:         relayInfo.PriceData.ModelPrice,
+		GroupRatio:         relayInfo.PriceData.GroupRatioInfo.GroupRatio,
+		ModelRatio:         relayInfo.PriceData.ModelRatio,
+		OtherRatios:        relayInfo.PriceData.OtherRatios(),
+		OriginModelName:    relayInfo.OriginModelName,
+		PerCallBilling:     common.StringsContains(constant.TaskPricePatches, relayInfo.OriginModelName) || relayInfo.PriceData.UsePrice,
+		TieredSnapshot:     relayInfo.TieredBillingSnapshot,
 	}
 	task.Quota = result.Quota
 	task.Data = result.TaskData
@@ -953,6 +960,10 @@ func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
 	// The client of a relayed event stream already has the vendor's events,
 	// including any error event; nothing can follow them.
 	if c.Writer.Written() {
+		return
+	}
+	if taskErr.LocalError && service.IsVideoPolicyError(taskErr.Error) {
+		respondPluginProtocolError(c, taskErr.StatusCode, taskErr.Code, taskErr.Message)
 		return
 	}
 	if middleware.RespondTaskPluginError(c, taskErr) {

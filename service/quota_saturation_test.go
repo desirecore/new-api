@@ -1,9 +1,13 @@
 package service
 
 import (
+	"errors"
 	"math"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -13,6 +17,7 @@ import (
 	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -124,6 +129,129 @@ func TestPreConsumeBillingRejectsSaturatedQuotaBeforeDeduction(t *testing.T) {
 	require.ErrorAs(t, apiErr, &clamp)
 	require.Same(t, info.QuotaClamp, clamp)
 	require.Nil(t, info.Billing)
+}
+
+func TestVideoWalletQuotaReadFailure(t *testing.T) {
+	previous := readVideoWalletQuota
+	t.Cleanup(func() { readVideoWalletQuota = previous })
+	readVideoWalletQuota = func(id int, fromDB bool) (int, error) {
+		require.Equal(t, 17, id)
+		require.False(t, fromDB)
+		return 0, errors.New("wallet lookup unavailable")
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("no hold can be created without an authoritative wallet balance")
+	}))
+	defer server.Close()
+	t.Setenv("DESIRECORE_VIDEO_POLICY_URL", server.URL)
+	t.Setenv("DESIRECORE_VIDEO_POLICY_TOKEN", strings.Repeat("t", 32))
+	var id string
+	denied := ReserveVideoQuota(t.Context(), 17, &id, 190, "zh-CN")
+	require.NotNil(t, denied)
+	require.Equal(t, http.StatusServiceUnavailable, denied.StatusCode)
+	require.Empty(t, id)
+}
+
+func TestVideoWalletReservationLifecycle(t *testing.T) {
+	const userID = 711
+	requests := make(chan videoPolicyRequest, 16)
+	policy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req videoPolicyRequest
+		if err := common.DecodeJson(r.Body, &req); err != nil {
+			t.Error(err)
+			return
+		}
+		requests <- req
+		switch req.TargetQuota {
+		case 401:
+			_, _ = w.Write([]byte(`{"allowed":false,"reason":"trial_video_disabled"}`))
+		case 402:
+			w.WriteHeader(http.StatusBadGateway)
+		case 403:
+			_, _ = w.Write([]byte(`{"allowed":false,"reason":"insufficient_quota"}`))
+		default:
+			_, _ = w.Write([]byte(`{"allowed":true}`))
+		}
+	}))
+	defer policy.Close()
+	t.Setenv("DESIRECORE_VIDEO_POLICY_URL", policy.URL)
+	t.Setenv("DESIRECORE_VIDEO_POLICY_TOKEN", strings.Repeat("t", 32))
+	for _, tc := range []struct {
+		name    string
+		target  int
+		code    types.ErrorCode
+		release bool
+	}{
+		{"initial policy denial", 401, "trial_video_disabled", false},
+		{"uncertain reservation", 402, "video_policy_unavailable", true},
+		{"ordinary funds exhausted", 403, types.ErrorCodeInsufficientUserQuota, false},
+		{"token quota exhausted", 450, types.ErrorCodePreConsumeTokenQuotaFailed, true},
+		{"request failed", 100, "", true},
+		{"zero settlement", 110, "", true},
+		{"same hold across retries", 120, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			seedUser(t, userID, 1000)
+			seedToken(t, 1, userID, "video", 410)
+			seedChannel(t, 1)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			info := &relaycommon.RelayInfo{VideoPolicy: true, UserId: userID, TokenId: 1, TokenKey: "video", OriginModelName: "video-alias", UsingGroup: "default", StartTime: time.Now(),
+				RelayFormat: types.RelayFormatOpenAIResponses, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 1},
+				PriceData: hosttypes.PriceData{ModelRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+			info.UserSetting.BillingPreference = "wallet_only"
+			denied := PreConsumeBilling(c, tc.target, info)
+			require.NotEmpty(t, requests)
+			hold := <-requests
+			require.Equal(t, userID, hold.UserID)
+			require.Equal(t, "reserve", hold.Operation)
+			require.Equal(t, tc.target, hold.TargetQuota)
+			require.Equal(t, common.GetPointer(1000), hold.WalletQuota)
+			require.NoError(t, uuid.Validate(hold.ReservationID))
+			if tc.code != "" {
+				require.NotNil(t, denied)
+				require.Equal(t, tc.code, denied.GetErrorCode())
+				require.Empty(t, info.VideoReservationID)
+			} else {
+				require.Nil(t, denied)
+				require.Equal(t, hold.ReservationID, info.VideoReservationID)
+				require.Equal(t, 1000-tc.target, getUserQuota(t, userID))
+				switch tc.target {
+				case 100:
+					info.Billing.Refund(c)
+					info.Billing.Refund(c)
+				case 110:
+					require.NoError(t, SettleBilling(c, info, 0))
+				case 120:
+					require.Nil(t, PreConsumeBilling(c, 200, info))
+					require.Nil(t, PreConsumeBilling(c, 150, info))
+					require.Len(t, requests, 1)
+					hold.TargetQuota = 200
+					hold.WalletQuota = common.GetPointer(880)
+					require.Equal(t, hold, <-requests)
+					PostTextConsumeQuota(c, info, &dto.Usage{PromptTokens: 170, TotalTokens: 170}, nil)
+					log := getLastLog(t)
+					require.Equal(t, 170, log.Quota)
+					var other map[string]any
+					require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+					require.Equal(t, hold.ReservationID, other["video_reservation_id"])
+					require.Equal(t, true, other["video_charge"])
+					require.Equal(t, 830, getUserQuota(t, userID))
+					require.Equal(t, 240, getTokenRemainQuota(t, 1))
+					require.Empty(t, requests)
+					return
+				}
+			}
+			if tc.release {
+				require.Eventually(t, func() bool { return len(requests) > 0 }, time.Second, 5*time.Millisecond)
+				require.Equal(t, videoPolicyRequest{UserID: userID, Operation: "release", ReservationID: hold.ReservationID}, <-requests)
+			}
+			require.Empty(t, requests)
+			require.Equal(t, 1000, getUserQuota(t, userID))
+			require.Eventually(t, func() bool { return getTokenRemainQuota(t, 1) == 410 }, time.Second, 5*time.Millisecond)
+		})
+	}
 }
 
 func TestPreConsumeBillingRejectsNegativeQuotaBeforeDeduction(t *testing.T) {

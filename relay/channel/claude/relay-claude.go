@@ -109,6 +109,22 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		info.StreamStatus.MarkCompleted()
 	}
 	if info.RelayFormat == types.RelayFormatClaude {
+		// Kimi Coding occasionally repeats the full prompt in the last delta
+		// while still reporting its cached subset. Correct only accounting;
+		// the client's original non-zero wire values stay intact.
+		if claudeResponse.Type == "message_delta" && info.GetChannelType() == constant.ChannelTypeAnthropic &&
+			strings.EqualFold(strings.TrimSuffix(info.ChannelBaseUrl, "/"), constant.ChannelSpecialBases["kimi-coding-plan"].ClaudeBaseURL) &&
+			claudeInfo.DeltaRepeatsCacheRead(claudeResponse.Usage) {
+			claudeResponse.Usage.InputTokens = claudeInfo.Usage.PromptTokens
+			info.RecordConversionDiagnostics(c, []types.ConversionDiagnostic{{
+				Code:     "kimi_coding_delta_includes_cache_read",
+				Path:     "usage.input_tokens",
+				Message:  "Kimi Coding delta included the cache read in its input count. Billing retained the message start input.",
+				Severity: types.ConversionDiagnosticWarning,
+				From:     types.RelayFormatClaude,
+				To:       types.RelayFormatClaude,
+			}})
+		}
 		FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
 
 		if claudeResponse.Type == "message_start" {

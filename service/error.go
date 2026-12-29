@@ -225,6 +225,8 @@ func TaskErrorFromAPIError(apiErr *types.NewAPIError) *taskdto.TaskError {
 	}
 	return &taskdto.TaskError{
 		Code:       string(apiErr.GetErrorCode()),
+		NoRetry:    IsVideoPolicyError(apiErr.Err),
+		LocalError: IsVideoPolicyError(apiErr.Err),
 		Message:    apiErr.Err.Error(),
 		StatusCode: apiErr.StatusCode,
 		Error:      apiErr.Err,

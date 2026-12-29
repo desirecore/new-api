@@ -21,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -224,18 +225,24 @@ func TestPriceDataReplaceAndApplyOtherRatios(t *testing.T) {
 func TestTaskBillingOtherFiltersHistoricalOtherRatios(t *testing.T) {
 	task := makeTask(1, 1, 100, 0, BillingSourceWallet, 0)
 	task.PrivateData.BillingContext.OtherRatios = map[string]float64{
-		"seconds":  2,
-		"identity": 1,
-		"zero":     0,
-		"negative": -1,
-		"nan":      math.NaN(),
-		"inf":      math.Inf(1),
+		"seconds":               2,
+		"identity":              1,
+		"video_charge":          1,
+		"video_reservation_id":  2,
+		"wallet_quota_deducted": 3,
+		"zero":                  0,
+		"negative":              -1,
+		"nan":                   math.NaN(),
+		"inf":                   math.Inf(1),
 	}
 
 	other := taskBillingOther(task).Snapshot()
 
 	assert.Equal(t, 2.0, other["seconds"])
 	assert.Equal(t, 1.0, other["identity"])
+	assert.NotContains(t, other, "video_charge")
+	assert.NotContains(t, other, "video_reservation_id")
+	assert.NotContains(t, other, "wallet_quota_deducted")
 	assert.NotContains(t, other, "zero")
 	assert.NotContains(t, other, "negative")
 	assert.NotContains(t, other, "nan")
@@ -311,12 +318,13 @@ func TestLogTaskConsumptionIncludesTieredSnapshotUsageFacts(t *testing.T) {
 	expression := `tier("720P", u("seconds") * 5)`
 	task := makeTask(userID, channelID, 100, 0, BillingSourceWallet, 0)
 	info := &relaycommon.RelayInfo{
-		UserId:          userID,
-		TokenId:         0,
-		OriginModelName: "wan2.5-i2v-preview",
-		UsingGroup:      "default",
-		ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: channelID},
-		TaskRelayInfo:   &relaycommon.TaskRelayInfo{Action: "GENERATE"},
+		UserId:             userID,
+		TokenId:            0,
+		OriginModelName:    "wan2.5-i2v-preview",
+		VideoReservationID: uuid.NewString(),
+		UsingGroup:         "default",
+		ChannelMeta:        &relaycommon.ChannelMeta{ChannelId: channelID},
+		TaskRelayInfo:      &relaycommon.TaskRelayInfo{Action: "GENERATE"},
 		PriceData: types.PriceData{
 			ModelPrice:     0.02,
 			Quota:          100,
@@ -336,6 +344,9 @@ func TestLogTaskConsumptionIncludesTieredSnapshotUsageFacts(t *testing.T) {
 
 	var other map[string]any
 	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.Equal(t, task.TaskID, other["task_id"])
+	assert.Equal(t, true, other["video_charge"])
+	assert.Equal(t, info.VideoReservationID, other["video_reservation_id"])
 	assert.Equal(t, "tiered_expr", other["billing_mode"])
 	assert.Equal(t, base64.StdEncoding.EncodeToString([]byte(expression)), other["expr_b64"])
 	assert.Equal(t, "720P", other["matched_tier"])
@@ -362,7 +373,7 @@ func TestLogTaskConsumptionWithoutSnapshotKeepsRatioMode(t *testing.T) {
 		GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1},
 	}
 	priceData.AddOtherRatio("size", 2)
-	task := makeTask(userID, channelID, 100, 0, BillingSourceWallet, 0)
+	task := makeTask(userID, channelID, 100, 0, BillingSourceSubscription, 12)
 	info := &relaycommon.RelayInfo{
 		UserId:          userID,
 		TokenId:         0,
@@ -379,6 +390,9 @@ func TestLogTaskConsumptionWithoutSnapshotKeepsRatioMode(t *testing.T) {
 	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
 	assert.Equal(t, true, other["is_task"])
 	assert.Equal(t, "/v1/videos", other["request_path"])
+	assert.Equal(t, BillingSourceSubscription, other["billing_source"])
+	assert.EqualValues(t, 12, other["subscription_id"])
+	assert.NotContains(t, other, "video_charge")
 	assert.NotContains(t, other, "billing_mode")
 	assert.NotContains(t, other, "expr_b64")
 	assert.NotContains(t, other, "matched_tier")
@@ -953,6 +967,12 @@ func TestRefundTaskQuota_Subscription(t *testing.T) {
 	require.NotNil(t, log)
 	assert.Equal(t, model.LogTypeRefund, log.Type)
 	assert.Zero(t, getTaskQuota(t, task.ID))
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.Equal(t, BillingSourceSubscription, other["billing_source"])
+	assert.EqualValues(t, subID, other["subscription_id"])
+	assert.Zero(t, other["wallet_quota_deducted"])
+	assert.NotContains(t, other, "video_charge")
 }
 
 func TestRefundTaskQuota_ZeroQuota(t *testing.T) {
@@ -1029,6 +1049,92 @@ func TestRefundTaskQuota_FundingFailureKeepsAccountingAndPendingMarker(t *testin
 // ===========================================================================
 // RecalculateTaskQuota tests
 // ===========================================================================
+
+func TestVideoTaskWalletSettlement(t *testing.T) {
+	db := useProviderPluginDatabase(t)
+	tables := []any{&model.Task{}, &model.Token{}, &model.Log{}}
+	require.NoError(t, db.AutoMigrate(tables...))
+	t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(tables...)) })
+	const userID, tokenID, channelID = 17, 27, 37
+	const charged, wallet, token = 2000, 400, 600
+	seedUser(t, userID, wallet)
+	seedChannel(t, channelID)
+	seedToken(t, tokenID, userID, "video-wallet-token", token)
+	seedChargedAccounting(t, userID, channelID, tokenID, charged, 1)
+	submitted := makeTask(userID, channelID, charged, tokenID, BillingSourceWallet, 0)
+	submitted.PrivateData.BillingContext.VideoCharge = true
+	require.NoError(t, db.Create(submitted).Error)
+	var task model.Task
+	require.NoError(t, db.First(&task, submitted.ID).Error)
+
+	var requests []videoPolicyRequest
+	policy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req videoPolicyRequest
+		if !assert.NoError(t, common.DecodeJson(r.Body, &req)) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		requests = append(requests, req)
+		assert.Equal(t, userID, req.UserID)
+		assert.NoError(t, uuid.Validate(req.ReservationID))
+		if req.TargetQuota == 100 {
+			writeJSON(w, http.StatusOK, map[string]any{"allowed": false, "reason": "trial_video_disabled"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"allowed": true})
+	}))
+	defer policy.Close()
+	t.Setenv("DESIRECORE_VIDEO_POLICY_URL", policy.URL)
+	t.Setenv("DESIRECORE_VIDEO_POLICY_TOKEN", uuid.NewString())
+	reason := common.NewMessage("Adjusted by the channel adaptor")
+	// Denied upstream, then insufficient local token and wallet respectively.
+	for _, delta := range []int{100, 700, 500} {
+		RecalculateTaskQuota(t.Context(), &task, charged+delta, reason)
+		assert.Equal(t, wallet, getUserQuota(t, userID))
+		assert.Equal(t, token, getTokenRemainQuota(t, tokenID))
+		assert.Equal(t, charged, getTokenUsedQuota(t, tokenID))
+		assert.Equal(t, charged, getTaskQuota(t, task.ID))
+		assert.Zero(t, countLogs(t))
+	}
+	RecalculateTaskQuota(t.Context(), &task, charged+350, reason)
+	assert.Equal(t, wallet-350, getUserQuota(t, userID))
+	assert.Equal(t, token-350, getTokenRemainQuota(t, tokenID))
+	assert.Equal(t, charged+350, getTaskQuota(t, task.ID))
+	RecalculateTaskQuota(t.Context(), &task, charged, reason)
+	require.True(t, RefundTaskQuota(t.Context(), &task, "failed"))
+	assert.Equal(t, wallet+charged, getUserQuota(t, userID))
+	assert.Equal(t, token+charged, getTokenRemainQuota(t, tokenID))
+	assert.Zero(t, getTaskQuota(t, task.ID))
+	policy.Close()
+
+	require.Len(t, requests, 6)
+	for i, delta := range map[int]int{0: 100, 1: 700, 3: 500, 5: 350} {
+		assert.Equal(t, "reserve", requests[i].Operation)
+		assert.Equal(t, delta, requests[i].TargetQuota)
+	}
+	for _, i := range []int{2, 4} {
+		assert.Equal(t, "release", requests[i].Operation)
+		assert.Equal(t, requests[i-1].ReservationID, requests[i].ReservationID)
+	}
+	assert.NotEqual(t, requests[3].ReservationID, requests[5].ReservationID)
+	var logs []model.Log
+	require.NoError(t, db.Order("id").Find(&logs).Error)
+	require.Len(t, logs, 3)
+	for i, log := range logs {
+		var other map[string]any
+		require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+		assert.Equal(t, task.TaskID, other["task_id"])
+		assert.Equal(t, true, other["video_charge"])
+		assert.Equal(t, []int{350, 350, charged}[i], log.Quota)
+		if i == 0 {
+			assert.Equal(t, model.LogTypeConsume, log.Type)
+			assert.Equal(t, requests[5].ReservationID, other["video_reservation_id"])
+		} else {
+			assert.Equal(t, model.LogTypeRefund, log.Type)
+			assert.NotContains(t, other, "video_reservation_id")
+		}
+	}
+}
 
 func TestRecalculate_PositiveDelta(t *testing.T) {
 	truncate(t)

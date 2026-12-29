@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -280,6 +281,83 @@ export const protocols = {openai_responses: {
   renderFinal: function() { return {output: []}; },
 }};
 `, key, key, channelType, encoded)
+}
+
+func TestVideoAccessPolicy(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	t.Setenv("DESIRECORE_VIDEO_POLICY_TOKEN", "")
+	t.Setenv("DESIRECORE_VIDEO_POLICY_URL", "")
+	t.Setenv("DESIRECORE_VIDEO_MODELS", "movie")
+	submit := func(method, path, name string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(method, path, nil)
+		c.Set("id", 52)
+		common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{Language: "zh-CN"})
+		if admitVideoSubmission(c, name) && admitVideoSubmission(c, name) {
+			c.Status(http.StatusNoContent)
+			c.Writer.WriteHeaderNow()
+		}
+		return recorder
+	}
+	require.Equal(t, http.StatusNoContent, submit(http.MethodPost, "/v1/videos", "movie").Code)
+	const credential = "test-video-access-provider-secret"
+	t.Setenv("DESIRECORE_VIDEO_POLICY_TOKEN", credential)
+	require.Equal(t, http.StatusServiceUnavailable, submit(http.MethodPost, "/v1/videos", "movie").Code)
+	for _, tc := range []struct{ method, path, model string }{
+		{http.MethodPost, "/v1/responses", "gpt-5.1"},
+		{http.MethodPost, "/v1/images/generations", "doubao-seedream-5-5-261028"},
+		{http.MethodPost, "/api/v3/images/generations", "doubao-seedream-5-5-261028"},
+		{http.MethodPost, "/v1/tasks/sunoapi", "suno_music"},
+		{http.MethodPost, "/v1/chat/completions", "movie-summary"},
+		{http.MethodGet, "/v1/videos/movie", "movie"},
+		{http.MethodHead, "/v1/videos/movie/content", "movie"},
+	} {
+		assert.Equal(t, http.StatusNoContent, submit(tc.method, tc.path, tc.model).Code, tc.path)
+	}
+	tokenTarget := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("the policy client followed a redirect")
+	}))
+	defer tokenTarget.Close()
+	for _, test := range []struct {
+		name   string
+		status int
+		body   string
+		allow  bool
+	}{
+		{"allow", http.StatusOK, `{"allowed":true}`, true},
+		{"status", http.StatusUnauthorized, `{"allowed":true}`, false},
+		{"redirect", http.StatusTemporaryRedirect, "", false},
+		{"missing", http.StatusOK, `{}`, false},
+		{"duplicate", http.StatusOK, `{"allowed":false,"allowed":true}`, false},
+		{"null", http.StatusOK, `{"allowed":null}`, false},
+		{"wrong type", http.StatusOK, `{"allowed":"true"}`, false},
+		{"unknown reason", http.StatusOK, `{"allowed":false,"reason":"other"}`, false},
+		{"conflict", http.StatusOK, `{"allowed":true,"reason":"trial_video_disabled"}`, false},
+		{"extra data", http.StatusOK, `{"allowed":true}{}`, false},
+		{"oversize", http.StatusOK, `{"allowed":true}` + strings.Repeat(" ", 1024), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Location", tokenTarget.URL)
+				w.WriteHeader(test.status)
+				_, _ = io.WriteString(w, test.body)
+			}))
+			defer server.Close()
+			t.Setenv("DESIRECORE_VIDEO_POLICY_URL", server.URL)
+			recorder := submit(http.MethodPost, "/v1/video/generations", "custom")
+			assert.EqualValues(t, 1, calls.Load(), "only one check per submission")
+			if test.allow {
+				assert.Equal(t, http.StatusNoContent, recorder.Code)
+			} else {
+				assert.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+				assert.Contains(t, recorder.Body.String(), "video_policy_unavailable")
+				assert.NotContains(t, recorder.Body.String(), credential)
+			}
+		})
+	}
 }
 
 func TestTokenModelLimitAllowsLegacyAliasAndModifierVariant(t *testing.T) {

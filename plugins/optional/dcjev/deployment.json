@@ -1,0 +1,13 @@
+{
+  "$schema": "./deployment.schema.json",
+  "model": "dc-jev",
+  "plugin": "dcjev",
+  "retries": 3,
+  "expression": "tier(\"base\", u(\"free_input\") * 0 / 1000000 + u(\"ark_input\") * 0.11939586 / 1000000 + u(\"ant_input\") * 0.05969793 / 1000000 + u(\"jev_input\") * 0.3066 / 1000000)",
+  "channels": [
+    { "priority": 40, "type": 61, "base_url": "https://api.siliconflow.cn", "auto_ban": 0 },
+    { "priority": 30, "type": 61, "base_url": "https://ark.cn-beijing.volces.com", "auto_ban": 0 },
+    { "priority": 20, "type": 61, "base_url": "https://maas-api.antdigital.com", "auto_ban": 0 },
+    { "priority": 10, "type": 60, "base_url": "https://g.desirecore.cc", "auto_ban": 0 }
+  ]
+}

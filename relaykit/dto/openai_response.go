@@ -277,17 +277,21 @@ type InputTokenDetails struct {
 	// takes the larger of this value, CacheWriteTokens, and CachedCreationTokens,
 	// and does not add them.
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
+	// Compatible Chat Completions may split this same write total by TTL.
+	CacheCreation *ClaudeCacheCreationUsage `json:"cache_creation,omitempty"`
 }
 
-// CacheWriteTokenDetails is OpenAI's split of cache writes by lifetime. The
-// two counts do not overlap and sum to cache_write_tokens.
+// CacheWriteTokenDetails holds alternative, non-additive TTL families:
+// 5m/1h on compatible Responses endpoints and 30m/12h on OpenAI.
 type CacheWriteTokenDetails struct {
+	TTL5mTokens  int `json:"ttl_5m_tokens,omitempty"`
+	TTL1hTokens  int `json:"ttl_1h_tokens,omitempty"`
 	TTL30mTokens int `json:"ttl_30m_tokens"`
 	TTL12hTokens int `json:"ttl_12h_tokens"`
 }
 
 func (d *CacheWriteTokenDetails) HasTokens() bool {
-	return d != nil && (d.TTL30mTokens != 0 || d.TTL12hTokens != 0)
+	return d != nil && (d.TTL5mTokens != 0 || d.TTL1hTokens != 0 || d.TTL30mTokens != 0 || d.TTL12hTokens != 0)
 }
 
 // CachedTokenDetails describes subsets of cached_tokens. Pointers distinguish
@@ -325,6 +329,10 @@ func (d InputTokenDetails) Clone() InputTokenDetails {
 		cacheWrite := *d.CacheWriteTokensDetails
 		d.CacheWriteTokensDetails = &cacheWrite
 	}
+	if d.CacheCreation != nil {
+		creation := *d.CacheCreation
+		d.CacheCreation = &creation
+	}
 	return d
 }
 
@@ -350,6 +358,30 @@ func (d InputTokenDetails) CacheWrite12hTokens() int {
 		return 0
 	}
 	return min(max(d.CacheWriteTokensDetails.TTL12hTokens, 0), d.CacheCreationTokensTotal())
+}
+
+// CacheWrite1hTokens returns the reported 1h subset of an inclusive write
+// total. Chat and Responses use different aliases for the same breakdown.
+// Missing or contradictory evidence leaves the aggregate at its base price.
+func (d InputTokenDetails) CacheWrite1hTokens() int {
+	var short, long int
+	if split := d.CacheCreation; split != nil {
+		short, long = split.Ephemeral5mInputTokens, split.Ephemeral1hInputTokens
+	}
+	if split := d.CacheWriteTokensDetails; split != nil {
+		if split.TTL30mTokens != 0 || split.TTL12hTokens != 0 {
+			return 0
+		}
+		if d.CacheCreation == nil {
+			short, long = split.TTL5mTokens, split.TTL1hTokens
+		} else if split.HasTokens() && (split.TTL5mTokens != short || split.TTL1hTokens != long) {
+			return 0
+		}
+	}
+	if short < 0 || long <= 0 || long > d.CacheCreationTokensTotal()-short {
+		return 0
+	}
+	return long
 }
 
 type OutputTokenDetails struct {

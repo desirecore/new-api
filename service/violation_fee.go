@@ -122,9 +122,23 @@ func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayIn
 		return false
 	}
 
-	if err := PostConsumeQuota(relayInfo, feeQuota, 0, true); err != nil {
+	// The failed request's reservation is being refunded separately.
+	// A policy fee has its own consumption log and therefore a fresh hold.
+	var feeReservation string
+	if relayInfo.VideoPolicy && relayInfo.BillingSource != BillingSourceSubscription {
+		if denied := ReserveVideoQuota(ctx.Request.Context(), relayInfo.UserId, &feeReservation, feeQuota, ""); denied != nil {
+			logger.LogError(ctx, common.LogText("video fee requires reconciliation: user=%d quota=%d code=%s", relayInfo.UserId, feeQuota, denied.GetErrorCode()))
+			return false
+		}
+		relayInfo.VideoReservationID = feeReservation
+	}
+	result, err := postConsumeQuotaWithResult(relayInfo, feeQuota, 0, true)
+	if err != nil {
 		logger.LogError(ctx, common.LogText("failed to charge violation fee: %s", err.Error()))
-		return false
+		if !result.FundingApplied || feeReservation == "" {
+			ReleaseVideoQuota(relayInfo.UserId, feeReservation)
+			return false
+		}
 	}
 
 	model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, feeQuota)
@@ -135,6 +149,9 @@ func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayIn
 	oai := apiErr.ToOpenAIError(common.UpstreamAddresses(ctx)...)
 
 	other := model.NewLogOther()
+	if feeReservation != "" {
+		MarkVideoCharge(other, feeReservation)
+	}
 	other.MergePublic(map[string]any{
 		"violation_fee":        true,
 		"violation_fee_code":   string(types.ErrorCodeViolationFeeGrokCSAM),
