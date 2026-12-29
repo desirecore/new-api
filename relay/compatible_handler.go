@@ -23,6 +23,13 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// UsesChatResponsesConversion keeps native Chat probes aligned with live routing.
+func UsesChatResponsesConversion(info *relaycommon.RelayInfo, passThroughGlobal bool) bool {
+	return info.RelayMode == relayconstant.RelayModeChatCompletions &&
+		!passThroughGlobal && !info.ChannelSetting.PassThroughBodyEnabled &&
+		service.ShouldChatCompletionsUseResponsesGlobal(info.ChannelId, info.ChannelType, info.OriginModelName)
+}
+
 func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
 	info.InitChannelMeta(c)
 
@@ -50,6 +57,10 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 
 	includeUsage := true
 	if m := info.MiMoASR; m != nil {
+		if m.Charge && info.RetryIndex > 0 {
+			// An earlier failure may have advertised an SSE error body.
+			info.IsStream = textReq.IsStream(c.Request)
+		}
 		ok := m.StartAttempt(info.ChannelId, info.UpstreamModelName, info.PriceData.GroupRatioInfo.GroupRatio)
 		if m.Charge && (!ok || info.Billing == nil || info.ChannelType != constant.ChannelTypeOpenAI) {
 			return types.NewError(fmt.Errorf("invalid MiMo ASR billing route"), types.ErrorCodeModelPriceError, types.ErrOptionWithSkipRetry())
@@ -81,10 +92,7 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 	adaptor.Init(info)
 
 	passThroughGlobal := model_setting.GetGlobalSettings().PassThroughRequestEnabled
-	if info.RelayMode == relayconstant.RelayModeChatCompletions &&
-		!passThroughGlobal &&
-		!info.ChannelSetting.PassThroughBodyEnabled &&
-		service.ShouldChatCompletionsUseResponsesGlobal(info.ChannelId, info.ChannelType, info.OriginModelName) {
+	if UsesChatResponsesConversion(info, passThroughGlobal) {
 		if info.MiMoASR != nil && info.MiMoASR.Charge {
 			return types.NewError(fmt.Errorf("MiMo ASR seconds require native Chat"), types.ErrorCodeModelPriceError, types.ErrOptionWithSkipRetry())
 		}

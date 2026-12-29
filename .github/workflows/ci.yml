@@ -156,5 +156,5 @@ jobs:
           go-version-file: go.mod
       - name: Verify model contracts on three real databases
         run: go test ./model -count=1
-      - name: Verify topology contracts on three real databases
-        run: go test ./controller -run TestModelTopologyDatabaseMatrix -count=1 -v
+      - name: Verify topology and ASR routing on three real databases
+        run: go test ./controller -run 'Test(ModelTopology|MiMoASRRouting)DatabaseMatrix' -count=1 -v
