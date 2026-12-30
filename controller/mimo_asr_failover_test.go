@@ -2,6 +2,7 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
@@ -23,6 +25,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -86,48 +89,127 @@ func setupMiMoASRFailoverWallet(t *testing.T) *gorm.DB {
 
 func TestMiMoASRFailoverWallet(t *testing.T) {
 	db := setupMiMoASRFailoverWallet(t)
+	t.Cleanup(func() {
+		require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, 2*time.Millisecond)
+	})
+	t.Setenv("DESIRECORE_GATEWAY_V1", "true")
+	t.Setenv("DESIRECORE_TEXT_FALLBACK_ROUTES", "")
 	client := service.GetHttpClient()
 	originalTransport := client.Transport
 	t.Cleanup(func() { client.Transport = originalTransport })
 	for i, tc := range []struct {
 		name                     string
-		stream                   bool
+		stream, negotiate        bool
 		attempts, status, charge int
 	}{
-		{"json", false, 2, 200, 63},
-		{"stream", true, 4, 200, 63},
-		{"exhausted", false, 4, 429, 0},
+		{"json", false, false, 2, 200, 63},
+		{"stream", true, false, 4, 200, 63},
+		{"exhausted", false, false, 4, 429, 0},
+		{"negotiated_stream", true, true, 4, 200, 63},
+		{"negotiated_exhausted", false, true, 4, 429, 0},
+		{"client_json", false, false, 2, 200, 63},
+		{"client_stream", true, true, 4, 200, 63},
+		{"client_english", false, true, 2, 200, 63},
+		{"client_override", false, true, 2, 200, 63},
+		{"client_nested", false, true, 1, 429, 0},
+		{"client_wrong_type", false, true, 1, 429, 0},
+		{"client_unknown", false, true, 1, 429, 0},
+		{"mixed_text", false, true, 1, 429, 0},
+		{"tools", false, true, 1, 429, 0},
+		{"outside_pilot", false, true, 1, 429, 0},
+		{"unknown_429", false, true, 1, 429, 0},
+		{"cancel", false, true, 1, 429, 0},
+		{"pinned", false, true, 1, 429, 0},
+		{"strict", false, true, 1, 429, 0},
+		{"partial_stream", true, true, 1, 200, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			const initial = 1000
+			initial := 1000
+			if tc.name == "outside_pilot" {
+				old := common.OptionMap[mimoasr.Option]
+				t.Cleanup(func() { common.OptionMap[mimoasr.Option] = old })
+				common.OptionMap[mimoasr.Option] = `{"mode":"seconds","channel_ids":[70,82,83,93],"price_per_hour":0.5,"pilot_user_id":999999}`
+				initial = 10000000 // Ordinary token pricing, without a seconds reservation.
+			}
 			user := model.User{Username: fmt.Sprintf("speech%d", i), AffCode: fmt.Sprintf("s%d", i), Quota: initial, Group: "default"}
 			require.NoError(t, db.Create(&user).Error)
 			token := model.Token{UserId: user.Id, Key: fmt.Sprintf("speech-test-%d", i), RemainQuota: initial, Status: common.TokenStatusEnabled}
 			require.NoError(t, db.Create(&token).Error)
-			raw, err := common.Marshal(miMoASRTestRequest(tc.stream))
+			input := miMoASRTestRequest(tc.stream)
+			if tc.name == "mixed_text" {
+				parts := input.Messages[0].Content.([]any)
+				input.Messages[0].Content = append(parts, map[string]any{"type": "text", "text": "extra"})
+			}
+			raw, err := common.Marshal(input)
 			require.NoError(t, err)
+			if tc.name == "tools" {
+				raw = append(raw[:len(raw)-1], `,"tools":[{"type":"function","function":{"name":"lookup"}}]}`...)
+			}
 			const audioPath = "messages.0.content.0.input_audio.data"
 			audio := gjson.GetBytes(raw, audioPath).String()
 			require.NotEmpty(t, audio)
+			var wantLanguage string
+			if strings.HasPrefix(tc.name, "client_") {
+				options := `{"language":"auto"}`
+				switch tc.name {
+				case "client_json":
+					wantLanguage = "auto"
+				case "client_stream":
+					options, wantLanguage = `{"language":"zh"}`, "zh"
+				case "client_english":
+					options, wantLanguage = `{"language":"en"}`, "en"
+				case "client_override":
+					wantLanguage = "zh"
+					allowed := db.Model(&model.Channel{}).Where("id IN ?", []int{70, 82, 83, 93})
+					require.NoError(t, allowed.Update("param_override", `{"asr_options":{"language":"zh"}}`).Error)
+					t.Cleanup(func() {
+						require.NoError(t, db.Model(&model.Channel{}).Where("id IN ?", []int{70, 82, 83, 93}).Update("param_override", nil).Error)
+					})
+				case "client_nested":
+					options = `{"language":"auto","state":{"extra":true}}`
+				case "client_wrong_type":
+					options = `{"language":["auto"]}`
+				case "client_unknown":
+					options = `{"language":"unknown-value"}`
+				}
+				raw = fmt.Appendf(nil, `{"model":"mimo-v2.5-asr","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"%s"}}]}],"asr_options":%s,"stream":%t}`, audio, options, tc.stream)
+			}
 			recorder := httptest.NewRecorder()
-			ctx, _ := gin.CreateTestContext(recorder)
+			ctx, engine := gin.CreateTestContext(recorder)
 			t.Cleanup(func() { common.CleanupBodyStorage(ctx) })
+			requestCtx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(cancel)
 			attempted := make(map[string]bool)
 			client.Transport = dcJevTransport(func(r *http.Request) (*http.Response, error) {
 				defer r.Body.Close()
+				assert.Empty(t, r.Header.Get("X-DesireCore-Error-Version"))
 				id := common.GetContextKeyInt(ctx, constant.ContextKeyChannelId)
+				assert.Contains(t, []int{70, 82, 83, 93}, id)
 				assert.Equal(t, fmt.Sprintf("asr-%d.example.com", id), r.URL.Host)
 				assert.Equal(t, fmt.Sprintf("Bearer fixture-%d", id), r.Header.Get("Authorization"))
 				payload, err := io.ReadAll(r.Body)
 				assert.NoError(t, err)
 				assert.True(t, audio == gjson.GetBytes(payload, audioPath).String(), "every attempt must relay the original clip")
+				if wantLanguage != "" {
+					assert.JSONEq(t, fmt.Sprintf(`{"language":%q}`, wantLanguage), gjson.GetBytes(payload, "asr_options").Raw)
+				} else {
+					assert.False(t, gjson.GetBytes(payload, "asr_options").Exists())
+				}
 				assert.False(t, attempted[r.Host], "a failed channel must not be retried")
 				attempted[r.Host] = true
 				// The one-second clip reserves two seconds once, even on the fourth attempt.
 				var reserved model.User
 				assert.NoError(t, db.First(&reserved, user.Id).Error)
-				assert.Equal(t, initial-125, reserved.Quota)
+				if tc.name != "outside_pilot" {
+					assert.Equal(t, initial-125, reserved.Quota)
+				}
 				status, media, body := 429, "application/json", `{"error":{"message":"quota exhausted","type":"rate_limit_error"}}`
+				switch tc.name {
+				case "unknown_429":
+					body = `{"error":{"message":"unconfirmed","type":"server_error"}}`
+				case "cancel":
+					cancel()
+				}
 				if tc.name == "json" && len(attempted) == 1 {
 					media = "text/event-stream"
 				}
@@ -137,25 +219,58 @@ func TestMiMoASRFailoverWallet(t *testing.T) {
 					if tc.stream {
 						media = "text/event-stream"
 						body = "data: " + strings.Replace(body, `"message"`, `"delta"`, 1) + "\n\ndata: [DONE]\n\n"
+						if tc.name == "partial_stream" {
+							body = "data: " + `{"model":"mimo-v2.5-asr","choices":[{"delta":{"content":"partial"}}]}` + "\n\n"
+						}
 					}
 				}
 				return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {media}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 			})
-			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(raw))
+			ctx.Request = httptest.NewRequestWithContext(requestCtx, http.MethodPost, "/v1/chat/completions", bytes.NewReader(raw))
 			ctx.Request.Header.Set("Content-Type", "application/json")
-			common.SetContextKey(ctx, constant.ContextKeyUserId, user.Id)
-			common.SetContextKey(ctx, constant.ContextKeyUserGroup, user.Group)
-			common.SetContextKey(ctx, constant.ContextKeyUsingGroup, user.Group)
-			common.SetContextKey(ctx, constant.ContextKeyTokenGroup, user.Group)
-			common.SetContextKey(ctx, constant.ContextKeyUserQuota, user.Quota)
-			common.SetContextKey(ctx, constant.ContextKeyUserSetting, dto.UserSetting{BillingPreference: "wallet_only", QuotaWarningEnabled: new(false)})
-			common.SetContextKey(ctx, constant.ContextKeyTokenId, token.Id)
-			common.SetContextKey(ctx, constant.ContextKeyTokenKey, token.Key)
-			middleware.Distribute()(ctx)
+			if tc.negotiate {
+				ctx.Request.Header.Set("X-DesireCore-Error-Version", "1")
+			}
+			if tc.name == "outside_pilot" {
+				ctx.Request.Header.Set("X-MiMo-ASR-Charge", "true")
+				ctx.Request.Header.Set("X-DesireCore-ASR", "1")
+			}
+			engine.POST(ctx.Request.URL.Path, service.DesireCoreGateway(), func(ctx *gin.Context) {
+				common.SetContextKey(ctx, constant.ContextKeyUserId, user.Id)
+				common.SetContextKey(ctx, constant.ContextKeyUserGroup, user.Group)
+				common.SetContextKey(ctx, constant.ContextKeyUsingGroup, user.Group)
+				common.SetContextKey(ctx, constant.ContextKeyTokenGroup, user.Group)
+				common.SetContextKey(ctx, constant.ContextKeyUserQuota, user.Quota)
+				common.SetContextKey(ctx, constant.ContextKeyUserSetting, dto.UserSetting{BillingPreference: "wallet_only", QuotaWarningEnabled: new(false)})
+				common.SetContextKey(ctx, constant.ContextKeyTokenId, token.Id)
+				common.SetContextKey(ctx, constant.ContextKeyTokenKey, token.Key)
+				switch tc.name {
+				case "pinned":
+					service.GetChannelConstraints(ctx).AddPin(hostdto.ChannelPin{ChannelId: 70, Source: hostdto.PinSourceToken, RetryMode: hostdto.PinRetrySingleAttempt})
+				case "strict":
+					service.RequestPolicy(ctx).SessionMode = "strict"
+				}
+			}, middleware.Distribute(), func(ctx *gin.Context) { Relay(ctx, types.RelayFormatOpenAI) })
+			engine.HandleContext(ctx)
 			require.False(t, ctx.IsAborted(), recorder.Body.String())
-			Relay(ctx, types.RelayFormatOpenAI)
 			require.Equal(t, tc.status, recorder.Code, recorder.Body.String())
 			assert.Len(t, attempted, tc.attempts)
+			if tc.negotiate {
+				assert.Equal(t, "1", recorder.Header().Get("X-DesireCore-Error-Version"))
+				assert.NotContains(t, recorder.Body.String(), "quota exhausted")
+				if tc.status == 429 {
+					assert.Equal(t, "forbidden", gjson.GetBytes(recorder.Body.Bytes(), "desirecore.replay").String())
+				}
+			}
+			switch tc.name {
+			case "negotiated_exhausted":
+				assert.Equal(t, "exhausted", gjson.GetBytes(recorder.Body.Bytes(), "desirecore.fallback").String())
+			case "client_nested", "client_wrong_type", "client_unknown", "mixed_text", "tools", "outside_pilot", "unknown_429":
+				assert.Equal(t, "unknown", gjson.GetBytes(recorder.Body.Bytes(), "desirecore.acceptance").String())
+			case "partial_stream":
+				assert.Contains(t, recorder.Body.String(), "partial")
+				assert.Contains(t, recorder.Body.String(), "stream_interrupted")
+			}
 			require.EventuallyWithT(t, func(check *assert.CollectT) {
 				var wallet model.User
 				var updated model.Token

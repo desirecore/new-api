@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/pkg/mimoasr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
@@ -48,6 +49,7 @@ type gatewayRequest struct {
 	noConnection   bool
 	taskSubmission bool
 	plainText      bool
+	asrMeter       *mimoasr.Meter
 	cooling        bool
 	nextID         int
 }
@@ -181,7 +183,7 @@ func (g *gatewayRequest) classify(err *types.NewAPIError) {
 			f.Reason = "upstream_quota_exhausted"
 		}
 		channel := g.route.channel(g.c.GetInt("channel_id"))
-		if channel.Reject429 && err.StatusCode == http.StatusTooManyRequests && (quota || code == "rate_limit_exceeded" || upstream.Type == "rate_limit_error") {
+		if (channel.Reject429 || g.asrMeter != nil) && err.StatusCode == http.StatusTooManyRequests && (quota || code == "rate_limit_exceeded" || upstream.Type == "rate_limit_error") {
 			f.Acceptance, f.Outcome = "not_accepted", "failed"
 		}
 	}

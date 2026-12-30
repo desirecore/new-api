@@ -294,12 +294,14 @@ func GatewayHTTP(c *gin.Context, client *http.Client, req *http.Request) (*http.
 	if err := c.Request.Context().Err(); err != nil {
 		return nil, err
 	}
-	// Only the selected backup may open one additional request. Preserve
-	// the caller's existing deadline throughout long, active streams.
-	if g.outbound > 0 && (g.outbound != 1 || g.nextID == 0 || g.nextID != c.GetInt("channel_id") ||
-		time.Since(g.started) >= gatewayStartBudget || c.Writer.Written() || g.writer.failed) {
+	// Every extra send consumes one channel-specific decision. The separate
+	// metered speech policy controls its own channel pool and attempt budget.
+	textBudgetExceeded := g.asrMeter == nil && (g.outbound != 1 || time.Since(g.started) >= gatewayStartBudget)
+	if g.outbound > 0 && (textBudgetExceeded || g.nextID == 0 || g.nextID != c.GetInt("channel_id") ||
+		c.Writer.Written() || g.writer.failed) {
 		return nil, errors.New("gateway attempt budget exhausted")
 	}
+	g.nextID = 0
 	// Keep idempotency metadata but don't offer the transport a way to
 	// reconstruct a POST after the payload may already have been sent.
 	req.GetBody = nil
@@ -329,12 +331,21 @@ func (g *gatewayRequest) retryDecision(err *types.NewAPIError, base PolicyDecisi
 	if g.outbound >= 2 {
 		g.failure.Fallback = "exhausted"
 	}
-	if g.route == nil || g.outbound == 0 || g.failure.Acceptance != "not_accepted" ||
+	if g.outbound == 0 || g.failure.Acceptance != "not_accepted" ||
 		g.c.Request.Context().Err() != nil || g.c.Writer.Written() || g.writer.failed ||
-		!g.plainText || RequestPolicy(g.c).SessionMode == "strict" || model_setting.GetGlobalSettings().PassThroughRequestEnabled {
+		RequestPolicy(g.c).SessionMode == "strict" || model_setting.GetGlobalSettings().PassThroughRequestEnabled {
 		return stop
 	}
 	if _, pinned, _ := GetChannelConstraints(g.c).ResolvedPin(); pinned {
+		return stop
+	}
+	if g.asrMeter != nil {
+		if left > 0 && base.Action == "retry" {
+			return base
+		}
+		return stop
+	}
+	if g.route == nil || !g.plainText {
 		return stop
 	}
 	first := g.route.channel(g.c.GetInt("channel_id"))
