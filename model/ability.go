@@ -232,8 +232,8 @@ func GetChannel(
 }
 
 // filterAbilitiesByConstraints applies the same ChannelSatisfiesFilters
-// predicate used by the memory-cache path. Propagate lookup errors for
-// negotiated routes and keep the existing identity rules for other callers.
+// predicate used by the memory-cache path. Negotiated routes propagate lookup
+// errors. ASR allowlists and pinned plugin identities require a known channel.
 func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters []dto.ChannelFilter) ([]Ability, error) {
 	if len(abilities) == 0 {
 		return nil, nil
@@ -254,7 +254,7 @@ func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters
 		if len(filtersByKind(filters, dto.FilterGatewayRoute)) > 0 {
 			return nil, err
 		}
-		if identityFilterRequiresKey(filters) {
+		if requiresChannelLookup(filters) {
 			return nil, nil
 		}
 		return abilities, nil
@@ -275,9 +275,9 @@ func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters
 	return filtered, nil
 }
 
-func identityFilterRequiresKey(filters []dto.ChannelFilter) bool {
+func requiresChannelLookup(filters []dto.ChannelFilter) bool {
 	for _, filter := range filters {
-		if filter.Kind == dto.FilterTaskPluginIdentity && filter.TaskPluginKey != "" {
+		if filter.Kind == dto.FilterMiMoASR || filter.Kind == dto.FilterTaskPluginIdentity && filter.TaskPluginKey != "" {
 			return true
 		}
 	}

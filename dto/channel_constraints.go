@@ -41,6 +41,7 @@ const (
 	FilterTaskPluginEndpoint ChannelFilterKind = "task_plugin_endpoint"
 	FilterTaskPluginIdentity ChannelFilterKind = "task_plugin_identity"
 	FilterResponsesWebSocket ChannelFilterKind = "responses_websocket"
+	FilterMiMoASR            ChannelFilterKind = "mimo_asr"
 )
 
 type ChannelFilter struct {
@@ -53,6 +54,9 @@ type ChannelFilter struct {
 	// TaskPluginRelayOnly excludes endpoint candidates after an ordinary relay
 	// channel wins selection, so retries keep using the same protocol handler.
 	TaskPluginRelayOnly bool
+	// RemainingASRChannels belongs to one request. A retry removes the
+	// failed channel without changing the billing policy or other requests.
+	RemainingASRChannels map[int]bool
 }
 
 type ChannelConstraints struct {

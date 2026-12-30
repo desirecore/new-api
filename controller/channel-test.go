@@ -3,6 +3,8 @@ package controller
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +23,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/pkg/mimoasr"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -28,6 +31,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 
@@ -129,6 +133,7 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	c, _ := gin.CreateTestContext(w)
 
 	testModel = strings.TrimSpace(testModel)
+	explicitModel := testModel != "" || (channel.TestModel != nil && strings.TrimSpace(*channel.TestModel) != "")
 	if testModel == "" {
 		if channel.TestModel != nil && *channel.TestModel != "" {
 			testModel = strings.TrimSpace(*channel.TestModel)
@@ -271,7 +276,14 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		}
 	}
 
-	request := buildTestRequest(testModel, endpointType, channel, isStream)
+	asrProbe := explicitModel && testModel == mimoasr.Model && channel.Type == constant.ChannelTypeOpenAI &&
+		requestPath == "/v1/chat/completions" && relayFormat == types.RelayFormatOpenAI
+	var request dto.Request
+	if asrProbe {
+		request = miMoASRTestRequest(isStream)
+	} else {
+		request = buildTestRequest(testModel, endpointType, channel, isStream)
+	}
 
 	info, err := relaycommon.GenRelayInfo(c, relayFormat, request, nil)
 
@@ -311,6 +323,20 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		}
 	}
 
+	if asrProbe {
+		policy, policyErr := service.MiMoASRPolicy(c)
+		if policyErr == nil && (info.UpstreamModelName != mimoasr.Model || (policy.Mode == "seconds" &&
+			(!policy.AllowsChannel(channel.Id) || relay.UsesChatResponsesConversion(info, model_setting.GetGlobalSettings().PassThroughRequestEnabled)))) {
+			policyErr = errors.New("invalid MiMo ASR billing route")
+		}
+		if policyErr != nil {
+			return testResult{context: c, localErr: policyErr, newAPIError: types.NewError(policyErr, types.ErrorCodeModelPriceError)}
+		}
+		// Observe the same raw JSON/SSE evidence as the relay, without a billing
+		// session. MiMo may return two seconds for the one-second WAV.
+		info.MiMoASR = &mimoasr.Meter{InputMS: 1000, MaxSeconds: 2}
+		info.ShouldIncludeUsage = isStream
+	}
 	testModel = info.UpstreamModelName
 	// 更新请求中的模型名称
 	request.SetModelName(testModel)
@@ -540,6 +566,16 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 			newAPIError: types.NewOpenAIError(bodyErr, types.ErrorCodeBadResponseBody, http.StatusInternalServerError),
 		}
 	}
+	if meter := info.MiMoASR; meter != nil {
+		issue := meter.EvidenceIssue()
+		if isStream && (info.StreamStatus == nil || !info.StreamStatus.IsNormalEnd() || info.StreamStatus.HasErrors()) {
+			issue = "incomplete_stream"
+		}
+		if issue != "" {
+			err := fmt.Errorf("MiMo ASR probe failed: %s", issue)
+			return testResult{context: c, localErr: err, newAPIError: types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway)}
+		}
+	}
 	info.SetEstimatePromptTokens(usage.PromptTokens)
 
 	quota, tieredResult := settleTestQuota(info, priceData, usage)
@@ -582,6 +618,9 @@ func attachTestBillingRequestInput(info *relaycommon.RelayInfo, request dto.Requ
 }
 
 func settleTestQuota(info *relaycommon.RelayInfo, priceData hosttypes.PriceData, usage *dto.Usage) (int, *billingexpr.TieredResult) {
+	if info != nil && info.MiMoASR != nil {
+		return 0, nil
+	}
 	if usage != nil && info != nil && info.TieredBillingSnapshot != nil {
 		isClaudeUsageSemantic := usage.UsageSemantic == "anthropic" || info.GetFinalRequestRelayFormat() == types.RelayFormatClaude
 		usedVars := billingexpr.UsedVars(info.TieredBillingSnapshot.ExprString)
@@ -605,6 +644,13 @@ func settleTestQuota(info *relaycommon.RelayInfo, priceData hosttypes.PriceData,
 }
 
 func buildTestLogOther(c *gin.Context, info *relaycommon.RelayInfo, priceData hosttypes.PriceData, usage *dto.Usage, tieredResult *billingexpr.TieredResult) *model.LogOther {
+	if info != nil && info.MiMoASR != nil {
+		other := service.GenerateTextOtherInfo(c, info, 0, priceData.GroupRatioInfo.GroupRatio, 0, 0, 0, -1, priceData.GroupRatioInfo.GroupSpecialRatio)
+		other.SetPublic("asr_duration_seconds", info.MiMoASR.Seconds)
+		other.SetPublic("asr_input_ms", info.MiMoASR.InputMS)
+		other.SetPublic("asr_billing_unit", "second")
+		return other
+	}
 	other := service.GenerateTextOtherInfo(c, info, priceData.ModelRatio, priceData.GroupRatioInfo.GroupRatio, priceData.CompletionRatio,
 		usage.PromptTokensDetails.CachedTokens, priceData.CacheRatio, priceData.ModelPrice, priceData.GroupRatioInfo.GroupSpecialRatio)
 	if tieredResult != nil {
@@ -741,6 +787,37 @@ func detectErrorMessageFromJSONBytes(jsonBytes []byte) string {
 		return "upstream returned error payload"
 	}
 	return message
+}
+
+// miMoASRTestRequest uses one second of synthetic silence, never user audio.
+func miMoASRTestRequest(stream bool) *dto.GeneralOpenAIRequest {
+	const sampleRate = 16000
+	const pcmBytes = sampleRate * 2 // 16-bit mono PCM
+	wav := make([]byte, 44+pcmBytes)
+	copy(wav, "RIFF")
+	binary.LittleEndian.PutUint32(wav[4:], 36+pcmBytes)
+	copy(wav[8:], "WAVEfmt ")
+	binary.LittleEndian.PutUint32(wav[16:], 16)
+	binary.LittleEndian.PutUint16(wav[20:], 1)
+	binary.LittleEndian.PutUint16(wav[22:], 1)
+	binary.LittleEndian.PutUint32(wav[24:], sampleRate)
+	binary.LittleEndian.PutUint32(wav[28:], sampleRate*2)
+	binary.LittleEndian.PutUint16(wav[32:], 2)
+	binary.LittleEndian.PutUint16(wav[34:], 16)
+	copy(wav[36:], "data")
+	binary.LittleEndian.PutUint32(wav[40:], pcmBytes)
+	audio := "data:audio/wav;base64," + base64.StdEncoding.EncodeToString(wav)
+	request := &dto.GeneralOpenAIRequest{
+		Model:  mimoasr.Model,
+		Stream: lo.ToPtr(stream),
+		Messages: []dto.Message{{Role: "user", Content: []any{
+			map[string]any{"type": "input_audio", "input_audio": map[string]any{"data": audio}},
+		}}},
+	}
+	if stream {
+		request.StreamOptions = &dto.StreamOptions{IncludeUsage: true}
+	}
+	return request
 }
 
 func buildTestRequest(model string, endpointType string, channel *model.Channel, isStream bool) dto.Request {

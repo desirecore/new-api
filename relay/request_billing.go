@@ -63,10 +63,7 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 }
 
 func prepareMiMoASR(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
-	common.OptionMapRWMutex.RLock()
-	raw := common.OptionMap[mimoasr.Option]
-	common.OptionMapRWMutex.RUnlock()
-	policy, err := mimoasr.ParsePolicy(raw)
+	policy, err := service.MiMoASRPolicy(c)
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithSkipRetry())
 	}

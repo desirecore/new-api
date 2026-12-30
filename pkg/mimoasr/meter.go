@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -23,11 +24,12 @@ const (
 )
 
 type Policy struct {
-	Mode    string  `json:"mode"`
-	Channel int     `json:"channel_id"`
-	Hourly  float64 `json:"price_per_hour"`
-	Pilot   int     `json:"pilot_user_id"`
-	All     bool    `json:"all_users"`
+	Mode     string  `json:"mode"`
+	Channel  int     `json:"channel_id,omitempty"` // Legacy single-channel option.
+	Channels []int   `json:"channel_ids,omitempty"`
+	Hourly   float64 `json:"price_per_hour"`
+	Pilot    int     `json:"pilot_user_id"`
+	All      bool    `json:"all_users"`
 }
 
 func ParsePolicy(raw string) (Policy, error) {
@@ -47,7 +49,7 @@ func ParsePolicy(raw string) (Policy, error) {
 	}
 	for name, v := range fields {
 		switch name {
-		case "mode", "channel_id", "price_per_hour", "pilot_user_id", "all_users":
+		case "mode", "channel_id", "channel_ids", "price_per_hour", "pilot_user_id", "all_users":
 			if v == nil {
 				return Policy{}, errors.New("null MiMo ASR billing field")
 			}
@@ -55,13 +57,33 @@ func ParsePolicy(raw string) (Policy, error) {
 			return Policy{}, errors.New("unknown MiMo ASR billing field")
 		}
 	}
+	_, single := fields["channel_id"]
+	_, multiple := fields["channel_ids"]
+	if single == multiple || (single && p.Channel <= 0) || (multiple && len(p.Channels) == 0) {
+		return Policy{}, errors.New("MiMo ASR requires either channel_id or nonempty channel_ids")
+	}
+	seen := make(map[int]bool, len(p.Channels))
+	for _, id := range p.Channels {
+		if id <= 0 || seen[id] {
+			return Policy{}, errors.New("MiMo ASR channel IDs must be distinct positive integers")
+		}
+		seen[id] = true
+	}
 	if (p.Mode == "seconds" && (p.All == (p.Pilot > 0))) || (p.Mode == "shadow" && (p.All || p.Pilot != 0)) {
 		return Policy{}, errors.New("MiMo ASR seconds require either one pilot or explicit all_users")
 	}
-	if (p.Mode != "shadow" && p.Mode != "seconds") || p.Channel <= 0 || p.Pilot < 0 || !(p.Hourly > 0) || math.IsInf(p.Hourly, 0) {
-		return Policy{}, errors.New("invalid MiMo ASR mode, channel, pilot or hourly price")
+	if (p.Mode != "shadow" && p.Mode != "seconds") || p.Pilot < 0 || !(p.Hourly > 0) || math.IsInf(p.Hourly, 0) {
+		return Policy{}, errors.New("invalid MiMo ASR mode, pilot or hourly price")
 	}
 	return p, nil
+}
+
+func (p Policy) AllowsChannel(id int) bool {
+	return id > 0 && (p.Channel == id || slices.Contains(p.Channels, id))
+}
+
+func (p Policy) ChargesUser(userID int) bool {
+	return p.Mode == "seconds" && (p.All || (p.Pilot > 0 && p.Pilot == userID))
 }
 
 type Meter struct {
@@ -82,7 +104,8 @@ type Meter struct {
 func (m *Meter) ClaimSettlement() bool { return m.Charge && m.settled.CompareAndSwap(false, true) }
 
 func Prepare(ctx context.Context, req *dto.GeneralOpenAIRequest, policy Policy, userID int, unit, group float64) (*Meter, error) {
-	meter := &Meter{Policy: policy, Charge: policy.Mode == "seconds" && (policy.All || (policy.Pilot > 0 && policy.Pilot == userID)), QuotaPerUnit: unit, GroupRatio: group}
+	policy.Channels = slices.Clone(policy.Channels)
+	meter := &Meter{Policy: policy, Charge: policy.ChargesUser(userID), QuotaPerUnit: unit, GroupRatio: group}
 	duration, err := inputDuration(ctx, req)
 	if err != nil {
 		if meter.Charge {
@@ -147,7 +170,7 @@ func (m *Meter) StartAttempt(channel int, upstream string, group float64) bool {
 	if m.InputMS > 0 {
 		m.Issue = ""
 	}
-	if channel != m.Channel || upstream != Model || m.GroupRatio != group {
+	if !m.AllowsChannel(channel) || upstream != Model || m.GroupRatio != group {
 		m.Issue = "route_changed"
 		return false
 	}
@@ -209,15 +232,24 @@ func (m *Meter) Quota(seconds int) (int, error) {
 	return quota, nil
 }
 
-func (m *Meter) Result() (int, string) {
+// EvidenceIssue checks the provider's completion and duration independently
+// of wallet pricing so channel probes can verify the same evidence.
+func (m *Meter) EvidenceIssue() string {
 	if m.Issue != "" {
-		return 0, m.Issue
+		return m.Issue
 	}
 	if !m.upstream || !m.completed {
-		return 0, "unconfirmed_response"
+		return "unconfirmed_response"
 	}
 	if m.Seconds <= 0 {
-		return 0, "missing_seconds"
+		return "missing_seconds"
+	}
+	return ""
+}
+
+func (m *Meter) Result() (int, string) {
+	if issue := m.EvidenceIssue(); issue != "" {
+		return 0, issue
 	}
 	q, err := m.Quota(m.Seconds)
 	if err != nil {

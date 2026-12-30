@@ -257,6 +257,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.LastError = newAPIError
 
 		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
+		if m := relayInfo.MiMoASR; m != nil && m.Charge && decision.Action == "retry" {
+			if _, pinned, _ := service.GetChannelConstraints(c).ResolvedPin(); pinned || c.Writer.Written() || c.Request.Context().Err() != nil {
+				decision = service.PolicyDecision{Action: "stop", Reason: "asr_replay_unsafe", Source: "system"}
+			}
+		}
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
 
@@ -344,7 +349,27 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 		service.RequestPolicy(c).BeginAttempt(channel, info.UsingGroup)
 		return channel, nil
 	}
-	channel, selectGroup, err := service.CacheGetRandomSatisfiedChannel(retryParam)
+	var channel *model.Channel
+	var err error
+	selectGroup := info.UsingGroup
+	if m := info.MiMoASR; m != nil && m.Charge {
+		// Keep the original billing group. Start at the highest remaining
+		// priority without resetting the outer retry budget. Channel health
+		// updates are asynchronous and cannot deduplicate this request.
+		filters := service.GetChannelConstraints(c).Filters
+		for _, f := range filters {
+			if f.Kind == taskdto.FilterMiMoASR {
+				delete(f.RemainingASRChannels, info.ChannelId)
+				channel, err = model.GetRandomSatisfiedChannel(selectGroup, info.OriginModelName, 0, filters)
+				break
+			}
+		}
+		if channel == nil && err == nil && info.LastError != nil {
+			return nil, info.LastError
+		}
+	} else {
+		channel, selectGroup, err = service.CacheGetRandomSatisfiedChannel(retryParam)
+	}
 	if err != nil {
 		return nil, types.NewError(errors.New(i18n.T(c, i18n.MsgRelayRetryGetChannelFailed, map[string]any{"Group": selectGroup, "Model": info.OriginModelName, "Error": err.Error()})), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 	}

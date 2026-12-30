@@ -8,6 +8,8 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/mimoasr"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -120,6 +122,72 @@ func TestRequestPolicyConfigReturnsSettingsWithoutMigration(t *testing.T) {
 	assert.Contains(t, response.Data, "options")
 	assert.NotContains(t, response.Data, "migration")
 	assert.NotContains(t, response.Data, "differences")
+}
+
+func TestMiMoASRRoutingDatabaseMatrix(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			dsn := os.Getenv(dialect.env)
+			if dialect.env != "" && dsn == "" {
+				t.Skipf("%s not configured", dialect.env)
+			}
+			db := modelManagementDB(t, dialect.kind, dsn)
+			for _, spec := range []struct {
+				id, priority int
+				group        string
+			}{
+				{1, 30, "default"}, // Not allowed, despite the higher priority.
+				{2, 20, "default"}, {3, 20, "default"}, {4, 10, "default"},
+				{5, 50, "other"}, {6, 40, "default"},
+			} {
+				ch := model.Channel{Id: spec.id, Type: constant.ChannelTypeOpenAI, Key: "test-only",
+					Status: common.ChannelStatusEnabled, Models: mimoasr.Model, Group: spec.group,
+					Priority: common.GetPointer(int64(spec.priority)), Weight: common.GetPointer(uint(1))}
+				if spec.id == 6 {
+					ch.Status = common.ChannelStatusAutoDisabled
+				}
+				require.NoError(t, db.Create(&ch).Error)
+				require.NoError(t, ch.AddAbilities(db))
+			}
+			for _, cached := range []bool{false, true} {
+				common.MemoryCacheEnabled = cached
+				model.InitChannelCache()
+				common.OptionMap = map[string]string{mimoasr.Option: `{"mode":"seconds","channel_ids":[2,3,4,5,6],"price_per_hour":0.5,"all_users":true}`}
+				ctx := newPinRetryContext()
+				ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"mimo-v2.5-asr"}`))
+				ctx.Request.Header.Set("Content-Type", "application/json")
+				common.SetContextKey(ctx, constant.ContextKeyUsingGroup, "default")
+				middleware.Distribute()(ctx)
+				require.False(t, ctx.IsAborted())
+				first := ctx.GetInt("channel_id")
+				require.Contains(t, []int{2, 3}, first)
+				common.OptionMap[mimoasr.Option] = `{"mode":"seconds","channel_id":1,"price_per_hour":1,"all_users":true}`
+				policy, err := service.MiMoASRPolicy(ctx)
+				require.NoError(t, err)
+				require.True(t, policy.AllowsChannel(first))
+				rejected := types.NewOpenAIError(errors.New("quota exhausted"), types.ErrorCodeBadResponseStatusCode, http.StatusTooManyRequests)
+				info := &relaycommon.RelayInfo{UsingGroup: "default", OriginModelName: mimoasr.Model,
+					MiMoASR: &mimoasr.Meter{Policy: policy, Charge: true}, LastError: rejected}
+				retry := &service.RetryParam{Ctx: ctx, TokenGroup: "auto", ModelName: mimoasr.Model}
+				for _, want := range []int{5 - first, 4} {
+					info.InitChannelMeta(ctx)
+					retry.IncreaseRetry()
+					next, apiErr := getChannel(ctx, info, retry)
+					require.Nil(t, apiErr)
+					require.NotNil(t, next)
+					assert.Equal(t, want, next.Id)
+					assert.Equal(t, "default", info.UsingGroup)
+				}
+				info.InitChannelMeta(ctx)
+				retry.IncreaseRetry()
+				next, apiErr := getChannel(ctx, info, retry)
+				assert.Nil(t, next)
+				assert.Same(t, rejected, apiErr)
+				assert.Equal(t, 3, retry.GetRetry())
+			}
+		})
+	}
 }
 
 func TestChannelAffinityRetryPriorities(t *testing.T) {

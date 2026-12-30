@@ -3,6 +3,7 @@ package model
 import (
 	"slices"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -14,6 +15,7 @@ var filterEvalOrder = []dto.ChannelFilterKind{
 	dto.FilterTaskPluginEndpoint,
 	dto.FilterTaskPluginIdentity,
 	dto.FilterResponsesWebSocket,
+	dto.FilterMiMoASR,
 }
 
 // ChannelSatisfiesFilters reports whether ch passes every filter.
@@ -94,6 +96,8 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 	switch filter.Kind {
 	case dto.FilterGatewayRoute:
 		return slices.Contains(filter.ChannelIDs, ch.Id)
+	case dto.FilterMiMoASR:
+		return ch.Type == constant.ChannelTypeOpenAI && ch.Status == common.ChannelStatusEnabled && filter.RemainingASRChannels[ch.Id]
 	case dto.FilterRequestPath:
 		if filter.RequestPath == "" {
 			return true
