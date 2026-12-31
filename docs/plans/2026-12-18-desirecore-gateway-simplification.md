@@ -1,6 +1,6 @@
 # DesireCore New API 升级与精简计划
 
-2026-12-18 · rc.52 已上线。第一批按方案 A 在独立分支完成开发和本机验收，尚未发布。下列版本号用于安排批次，正式发版时再确定。
+2026-12-31 · 第一批按方案 A 纳入 [rc.52-desirecore.9](../releases/v1.0.0-rc.52-desirecore.9.md)。实际部署进度以运维记录为准。后两批为候选范围，版本待定。
 
 ## 第一步　升级网关并统一发布基线
 
@@ -12,7 +12,7 @@
 
 DesireCore 客户端承载用户对话和生成体验，Server 负责用户、团队、订单、收款与商业账本，Admin 负责业务运营。New API 负责渠道路由、执行凭据、实时额度、用量结算、任务与运维。按以下批次独立验证和发布。
 
-### 第一批　控制台与公开入口（候选 .2）
+### 第一批　控制台与公开入口（.9）
 
 | 模块 | 处理方式 | 验收重点 |
 | --- | --- | --- |
@@ -38,13 +38,13 @@ DesireCore 客户端承载用户对话和生成体验，Server 负责用户、�
 - 用 `GOWORK=off go test ./controller -run 'TestModelManagementDatabaseMatrix|TestModelScopeRejects' -count=1 -v` 验证 SQLite 3.50.4、MySQL 8.0.46 和 PostgreSQL 16.16，后两者分别设置隔离库的 `TEST_MYSQL_DSN` 和 `TEST_POSTGRES_DSN`。三库均通过，无迁移。
 - 权限检查参考 [OWASP ASVS 5.0.0](https://owasp.org/www-project-application-security-verification-standard/)、[认证](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)、[会话](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)、[授权](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html)及 [OAuth](https://cheatsheetseries.owasp.org/cheatsheets/OAuth2_Cheat_Sheet.html) 指南。服务端复核权限，旧注册配置不能绕过精简模式。验证匿名、普通用户、管理员与 Root 的入口差异，测试 OAuth 拒绝新开户时不写用户、不签发会话。未实连第三方身份服务，未进行完整合规评估。
 
-### 第二批　网关自营交易（候选 .3）
+### 第二批　网关自营交易
 
 先盘点易支付、Stripe、Creem、Waffo 等支付渠道的未完成订单、回调和退款，再核对未核销兑换码、未结返佣及余额。按渠道停止新增充值、自购订阅和发码。存量交易仍可完成、退款、查询和对账，待清零并核实调用方后再退对应接口与 SDK。
 
 保留后台套餐管理、支付合规确认、订阅实例与扣费偏好。12 月 10 日团队算力包上线后曾因订阅权限不足导致付款后交付中断。保留 Server 服务账号的 `billing:read`、`billing:write` 及审计依赖。参见[团队套餐交付](https://github.com/desirecore/desirecore-server/blob/916960c2714730005226a010cb1fa7dfbee49637/apps/cloud-api/src/newapi/team-pack-subscriptions.ts)和[团队退款](https://github.com/desirecore/desirecore-server/blob/916960c2714730005226a010cb1fa7dfbee49637/apps/cloud-api/src/newapi/team-refunds.ts)。
 
-### 第三批　按使用证据删除独立实现（候选 .4）
+### 第三批　按使用证据删除独立实现
 
 分别核对官方云和私有部署的 io.net 实例与自动化、第三方登录绑定、插件来源、Midjourney、Suno 和其他低频渠道。每项记录统计时段、路由访问、启用配置、在途任务、历史下载及恢复方式。确认无依赖后再逐个删除，证据不足的模块保留。
 
