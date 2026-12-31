@@ -226,6 +226,16 @@ it('keeps input, output and cache quantities readable without empty metric cells
   expect(screen.getByText('Cache ↑ 200')).toBeVisible()
 })
 
+it.each([
+  { cache_write_tokens: 600, cache_creation_tokens_1h: 200 },
+  { cache_creation_tokens: 600, cache_creation_tokens_1h: 200 },
+  { cache_creation_tokens_12h: 600 },
+  { cache_creation_tokens_5m: 400, cache_creation_tokens_1h: 200 },
+])('shows the full mobile cache write count for %j', (other) => {
+  renderLogs({ logs: [{ ...log, other: JSON.stringify(other) }] })
+  expect(screen.getByText('Cache ↑ 600')).toBeVisible()
+})
+
 it('shows the established empty state when no logs exist', () => {
   renderLogs({ logs: [] })
   expect(screen.getByText('No Logs Found')).toBeVisible()

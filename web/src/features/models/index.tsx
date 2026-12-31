@@ -159,10 +159,18 @@ function ModelsContent() {
         <SectionPageLayout.Actions>{actions}</SectionPageLayout.Actions>
         <SectionPageLayout.Content>
           <div className='flex h-full min-h-0 flex-col gap-4'>
-            <Tabs value={activeSection} onValueChange={handleSectionChange}>
-              <TabsList className='max-w-full flex-wrap justify-start group-data-horizontal/tabs:h-auto'>
+            <Tabs
+              className='min-w-0 shrink-0'
+              value={activeSection}
+              onValueChange={handleSectionChange}
+            >
+              <TabsList className='max-w-full justify-start overflow-x-auto'>
                 {MODELS_SECTION_IDS.map((section) => (
-                  <TabsTrigger key={section} value={section}>
+                  <TabsTrigger
+                    className='flex-none'
+                    key={section}
+                    value={section}
+                  >
                     {t(SECTION_META[section].tabKey)}
                   </TabsTrigger>
                 ))}

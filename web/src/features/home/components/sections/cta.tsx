@@ -22,6 +22,7 @@ import { useTranslation } from 'react-i18next'
 
 import { AnimateInView } from '@/components/animate-in-view'
 import { Button } from '@/components/ui/button'
+import { useStatus } from '@/hooks/use-status'
 
 interface CTAProps {
   className?: string
@@ -30,8 +31,13 @@ interface CTAProps {
 
 export function CTA(props: CTAProps) {
   const { t } = useTranslation()
+  const { status } = useStatus()
 
-  if (props.isAuthenticated) {
+  if (
+    props.isAuthenticated ||
+    status?.desirecore_console ||
+    status?.register_enabled === false
+  ) {
     return null
   }
 

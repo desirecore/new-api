@@ -120,6 +120,7 @@ async function renderList(
   ],
   options: {
     pricing?: ModelPricingEntry[] | Promise<ModelPricingConfig>
+    compact?: boolean
     waitForPricing?: boolean
     initialUrl?: string
     total?: number
@@ -157,6 +158,9 @@ async function renderList(
   })
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  })
+  client.setQueryData(['status'], {
+    desirecore_console: options.compact ?? false,
   })
   clients.push(client)
   const root = createRootRoute()
@@ -207,6 +211,39 @@ afterEach(async () => {
     .getState()
     .setConfig({ currency: { ...DEFAULT_CURRENCY_CONFIG } })
   await i18n.changeLanguage('en')
+})
+
+it('explains how to populate an empty channel list without importing the catalog', async () => {
+  await renderList([], { compact: true })
+  expect(
+    screen.getByText(/Add models to a channel or select All models/)
+  ).toBeVisible()
+})
+
+it('defaults to configured channels and resets pagination when switching scope', async () => {
+  const user = userEvent.setup()
+  const { get, router } = await renderList([channel], {
+    compact: true,
+    total: 62,
+    initialUrl: '/models/metadata?page=2',
+  })
+  const selector = screen.getByRole('combobox', { name: 'Model scope' })
+  expect(selector).toHaveValue('configured')
+  expect(
+    screen.getByRole('option', { name: 'No available channels' })
+  ).toBeInTheDocument()
+  await user.selectOptions(selector, 'unpriced')
+  await waitFor(() =>
+    expect(router.state.location.search).toMatchObject({
+      channel_state: 'unpriced',
+      page: 1,
+    })
+  )
+  expect(get).toHaveBeenCalledWith('/api/models/', {
+    params: expect.objectContaining({ channel_state: 'unpriced', p: 1 }),
+  })
+  await user.selectOptions(selector, 'all')
+  await waitFor(() => expect(selector).toHaveValue('all'))
 })
 
 it('requests channel models and distinguishes catalog policy from availability using compact labels', async () => {
