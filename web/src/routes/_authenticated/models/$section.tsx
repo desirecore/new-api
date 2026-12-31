@@ -49,6 +49,10 @@ const modelsSearchSchema = z.object({
   filter: z.string().optional().catch(''),
   vendor: z.array(z.string()).optional().catch([]),
   status: z.array(z.string()).optional().catch([]),
+  channel_state: z
+    .enum(['all', 'configured', 'unconfigured', 'offline', 'unpriced'])
+    .optional()
+    .catch(undefined),
   square_state: z
     .array(z.enum(['visible', 'unavailable', 'hidden', 'partial']))
     .optional()

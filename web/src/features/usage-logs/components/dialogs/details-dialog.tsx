@@ -413,7 +413,8 @@ function TokenBreakdown(props: { log: UsageLog; other: LogOtherData }) {
   // cache_creation_tokens counts OpenAI 30-minute and 12-hour writes together.
   const cacheWrite30m =
     cacheWrite12h > 0 ? Math.max(cacheWrite - cacheWrite12h, 0) : 0
-  const hasTokens = promptTokens > 0 || completionTokens > 0
+  const hasTokens =
+    promptTokens > 0 || completionTokens > 0 || hasAnyCacheTokens(other)
 
   if (!hasTokens) return null
 

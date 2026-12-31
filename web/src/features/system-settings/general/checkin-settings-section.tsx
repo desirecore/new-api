@@ -33,6 +33,7 @@ import {
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
+import { useStatus } from '@/hooks/use-status'
 
 import {
   SettingsForm,
@@ -61,6 +62,7 @@ export function CheckinSettingsSection({
   }
 }) {
   const { t } = useTranslation()
+  const { status } = useStatus()
   const updateOption = useUpdateOption()
 
   const form = useForm<Values>({
@@ -111,6 +113,15 @@ export function CheckinSettingsSection({
     form.reset(values)
   }
 
+  if (status?.desirecore_console) {
+    return (
+      <SettingsSection title={t('Check-in Settings')}>
+        <p className='text-muted-foreground text-sm'>
+          {t('Check-in feature is not enabled')}
+        </p>
+      </SettingsSection>
+    )
+  }
   return (
     <SettingsSection title={t('Check-in Settings')}>
       <Form {...form}>

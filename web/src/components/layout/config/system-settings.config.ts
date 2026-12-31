@@ -48,7 +48,8 @@ import type { NavGroup, SidebarBadges, SidebarView } from '../types'
  */
 function getSystemSettingsNavGroups(
   t: TFunction,
-  badges: SidebarBadges
+  badges: SidebarBadges,
+  compact = false
 ): NavGroup[] {
   return [
     {
@@ -71,7 +72,10 @@ function getSystemSettingsNavGroups(
           badge: badges.modelPricing,
           items: getBillingSectionNavItems(t, {
             'model-pricing': badges.modelPricing,
-          }),
+          }).filter(
+            (item) =>
+              !compact || item.url !== '/system-settings/billing/checkin'
+          ),
         },
         {
           title: t('Models'),
@@ -91,7 +95,9 @@ function getSystemSettingsNavGroups(
         {
           title: t('Console Content'),
           icon: Layout,
-          items: getContentSectionNavItems(t),
+          items: getContentSectionNavItems(t).filter(
+            (item) => !compact || item.url !== '/system-settings/content/chat'
+          ),
         },
         {
           title: t('Operations'),

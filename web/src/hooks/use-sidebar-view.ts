@@ -32,6 +32,7 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import { useSidebarConfig } from './use-sidebar-config'
 import { useSidebarData } from './use-sidebar-data'
+import { useStatus } from './use-status'
 
 /** Sentinel key used for the root navigation in animation `key=` props */
 const ROOT_VIEW_KEY = '__root'
@@ -51,6 +52,7 @@ const ROOT_VIEW_KEY = '__root'
  */
 export function useSidebarView(): ResolvedSidebarView {
   const { t } = useTranslation()
+  const { status } = useStatus()
   const pathname = useLocation({ select: (l) => l.pathname })
   const userRole = useAuthStore((s) => s.auth.user?.role)
   const modelPricingBadge = useModelPricingIssueBadge()
@@ -77,7 +79,7 @@ export function useSidebarView(): ResolvedSidebarView {
     return {
       key: view.id,
       view,
-      navGroups: view.getNavGroups(t, badges),
+      navGroups: view.getNavGroups(t, badges, status?.desirecore_console),
     }
   }
 

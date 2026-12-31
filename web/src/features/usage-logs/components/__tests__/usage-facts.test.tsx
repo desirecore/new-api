@@ -160,6 +160,18 @@ test('keeps one cache write row and no cache prices for OpenAI logs without 12-h
   queryClient.clear()
 })
 
+test('keeps cache-only usage and partial duration details visible without text tokens', () => {
+  const queryClient = renderDetails({
+    cache_tokens: 100,
+    cache_write_tokens: 600,
+    cache_creation_tokens_1h: 200,
+  })
+  expect(rowValue('Cache Read')).toBe('100')
+  expect(rowValue('Cache Write')).toBe('600')
+  expect(rowValue('Cache Write (1h)')).toBe('200')
+  queryClient.clear()
+})
+
 test('shows matching GPT cache duration labels in billing details and the tier table', () => {
   const queryClient = renderDetails(
     {

@@ -93,7 +93,13 @@ export interface PrefillGroup {
 /**
  * Get models list parameters
  */
+export type ChannelState =
+  | 'configured'
+  | 'unconfigured'
+  | 'offline'
+  | 'unpriced'
 export interface GetModelsParams {
+  channel_state?: ChannelState
   square_state?: ModelSquareState
   include_channel_models?: boolean
   p?: number
@@ -107,6 +113,7 @@ export interface GetModelsParams {
  * Search models parameters
  */
 export interface SearchModelsParams {
+  channel_state?: ChannelState
   square_state?: ModelSquareState
   include_channel_models?: boolean
   keyword?: string
