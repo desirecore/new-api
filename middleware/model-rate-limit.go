@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 
 	"github.com/gin-gonic/gin"
@@ -93,6 +94,7 @@ func redisRateLimitHandler(subject string, duration int64, totalMaxCount, succes
 			return
 		}
 		if !allowed {
+			markUserRateLimit(c, duration)
 			abortWithOpenAiMessage(c, http.StatusTooManyRequests, i18n.T(c, i18n.MsgRateLimitReached, map[string]any{"Minutes": setting.ModelRequestRateLimitDurationMinutes, "Max": successMaxCount}))
 			return
 		}
@@ -117,6 +119,7 @@ func redisRateLimitHandler(subject string, duration int64, totalMaxCount, succes
 			}
 
 			if !allowed {
+				markUserRateLimit(c, duration)
 				abortWithOpenAiMessage(c, http.StatusTooManyRequests, i18n.T(c, i18n.MsgRateLimitTotalReached, map[string]any{"Minutes": setting.ModelRequestRateLimitDurationMinutes, "Max": totalMaxCount}))
 				return
 			}
@@ -142,6 +145,7 @@ func memoryRateLimitHandler(subject string, duration int64, totalMaxCount, succe
 
 		// 1. 检查总请求数限制（当totalMaxCount为0时跳过）
 		if totalMaxCount > 0 && !inMemoryRateLimiter.Request(totalKey, totalMaxCount, duration) {
+			markUserRateLimit(c, duration)
 			abortWithOpenAiMessage(c, http.StatusTooManyRequests, i18n.T(c, i18n.MsgRateLimitTotalReached, map[string]any{"Minutes": setting.ModelRequestRateLimitDurationMinutes, "Max": totalMaxCount}))
 			return
 		}
@@ -150,6 +154,7 @@ func memoryRateLimitHandler(subject string, duration int64, totalMaxCount, succe
 		if successMaxCount > 0 {
 			reservation = inMemoryRateLimiter.Reserve(successKey, successMaxCount, duration)
 			if reservation == nil {
+				markUserRateLimit(c, duration)
 				abortWithOpenAiMessage(c, http.StatusTooManyRequests, i18n.T(c, i18n.MsgRateLimitReached, map[string]any{"Minutes": setting.ModelRequestRateLimitDurationMinutes, "Max": successMaxCount}))
 				return
 			}
@@ -165,6 +170,9 @@ func memoryRateLimitHandler(subject string, duration int64, totalMaxCount, succe
 }
 
 func modelRequestSucceeded(c *gin.Context) bool {
+	if service.GatewayNegotiated(c) {
+		return service.RequestPolicy(c).Successful
+	}
 	status, _ := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
 	return c.Writer.Status() < 400 && !status.ResponseFailed()
 }
@@ -228,4 +236,14 @@ func rateLimitCapacity(count int, durationSeconds int64) int64 {
 		return math.MaxInt64
 	}
 	return c * durationSeconds
+}
+
+func markUserRateLimit(c *gin.Context, duration int64) {
+	if !service.GatewayNegotiated(c) {
+		return
+	}
+	service.SetGatewayRejection(c, "user_rate_limited")
+	if duration > 0 {
+		c.Header("Retry-After", strconv.FormatInt(duration, 10))
+	}
 }

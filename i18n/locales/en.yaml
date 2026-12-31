@@ -100,3 +100,10 @@ channel.upstream_update_failed_channels: "Failed channel IDs (showing {{.Shown}}
 channel.upstream_update_more_omitted: " ({{.Count}} more omitted)"
 
 channel.notify_scheduled_subject: "Channel \"{{.Name}}\" (#{{.Id}}) plugin notification"
+
+gateway.failed: "The request could not be completed."
+gateway.interrupted: "The reply was interrupted."
+gateway.context: "The context length limit was exceeded."
+gateway.too_large: "The request is too large."
+gateway.unavailable: "The model is temporarily unavailable."
+gateway.limited: "Too many requests. Please try again later."

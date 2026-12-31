@@ -118,6 +118,20 @@ func (p *RetryParam) ResetRetryNextTry() {
 //	         分组B, 优先级1
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
 	filters := GetChannelConstraints(param.Ctx).Filters
+	if g := gateway(param.Ctx); g != nil && param.GetRetry() > 0 {
+		if g.nextID == 0 || g.route == nil || g.c.Request.Context().Err() != nil || g.c.Writer.Written() {
+			return nil, param.TokenGroup, errors.New("gateway fallback unavailable")
+		}
+		ch, err := model.CacheGetChannel(g.nextID)
+		if err != nil {
+			return nil, g.route.Group, err
+		}
+		ok, _ := model.ChannelSatisfiesFilters(ch, g.route.Model, filters)
+		if !ok || !g.independent(ch) || !model.IsChannelEnabledForGroupModel(g.route.Group, g.route.Model, ch.Id) {
+			return nil, g.route.Group, errors.New("gateway fallback no longer eligible")
+		}
+		return ch, g.route.Group, nil
+	}
 	affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
 
 	if param.TokenGroup == "auto" {
@@ -328,6 +342,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 	}
 
 	usingGroup := retry.TokenGroup
+	prepareGatewayRoute(c, usingGroup, modelName)
 	var channel *model.Channel
 	var selectGroup string
 	if retry.GetRetry() == 0 {
@@ -358,7 +373,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 					MarkChannelAffinityUsed(c, usingGroup, preferred.Id)
 				}
 			}
-			if !affinityUsable && !ShouldKeepChannelAffinityOnChannelDisabled() {
+			if !affinityUsable && !GatewayNegotiated(c) && !ShouldKeepChannelAffinityOnChannelDisabled() {
 				ClearCurrentChannelAffinityCache(c)
 			}
 			if !affinityUsable && RequestPolicy(c).SessionMode == "strict" {
@@ -376,7 +391,24 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			if usingGroup == "auto" {
 				groups = GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup))
 			}
-			configured, err = model.IsModelConfiguredForGroups(groups, modelName)
+			if g := gateway(c); g != nil {
+				var total, enabled, eligible int
+				total, enabled, eligible, err = model.DiagnoseChannelSupply(groups, modelName, constraints.Filters)
+				configured = total > 0
+				logger.LogInfo(c, common.LogText("gateway v1 empty selection configured=%d enabled=%d eligible=%d", total, enabled, eligible))
+				if err == nil && enabled > 0 {
+					switch {
+					case eligible > 0:
+						SetGatewayRejection(c, "routing_error")
+					case !g.cooling:
+						SetGatewayRejection(c, "route_incompatible")
+					}
+				} else if enabled == 0 {
+					SetGatewayRejection(c, "route_unavailable")
+				}
+			} else {
+				configured, err = model.IsModelConfiguredForGroups(groups, modelName)
+			}
 		}
 		if err != nil {
 			showGroup := usingGroup

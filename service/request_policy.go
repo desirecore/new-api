@@ -34,6 +34,8 @@ type PolicyEvent struct {
 	ElapsedMS   int64          `json:"elapsed_ms"`
 	Decision    PolicyDecision `json:"decision"`
 	Health      string         `json:"health,omitempty"`
+	Acceptance  string         `json:"acceptance,omitempty"`
+	Outcome     string         `json:"outcome,omitempty"`
 }
 
 // RequestPolicyState records how one request was routed so administrators can
@@ -136,6 +138,10 @@ func RecordPolicyFailure(c *gin.Context, channelID int, err *types.NewAPIError, 
 	if source == "local" {
 		event.Decision.Reason = "local_rejection"
 	}
+	if g := gateway(c); g != nil {
+		f := g.rejection(err.StatusCode)
+		event.ErrorCode, event.Acceptance, event.Outcome = f.Reason, f.Acceptance, f.Outcome
+	}
 	state.AddEvent(event)
 	event.Decision, event.Health = decision, "unchanged"
 	if c.GetBool("auto_ban") && ShouldDisableChannel(err) {
@@ -153,7 +159,7 @@ func MarkRequestPolicySuccess(c *gin.Context, stream *relaycommon.StreamStatus) 
 		return
 	}
 	state.OutcomeRecorded = true
-	state.Successful = stream == nil || stream.IsNormalEnd() && !stream.HasErrors() && (stream.ResponseOutcome() == "" || stream.ResponseOutcome() == "completed")
+	state.Successful = gatewayStreamSucceeded(c, stream) && (stream == nil || stream.IsNormalEnd() && !stream.HasErrors() && (stream.ResponseOutcome() == "" || stream.ResponseOutcome() == "completed"))
 	decision := PolicyDecision{Action: "success", Reason: "request_completed", Source: "upstream"}
 	if !state.Successful {
 		decision = PolicyDecision{Action: "stop", Reason: "stream_not_successful", Source: "system"}
@@ -162,7 +168,16 @@ func MarkRequestPolicySuccess(c *gin.Context, stream *relaycommon.StreamStatus) 
 	if c != nil {
 		channelID = c.GetInt("channel_id")
 	}
-	state.AddEvent(PolicyEvent{ChannelID: channelID, Decision: decision})
+	event := PolicyEvent{ChannelID: channelID, Decision: decision}
+	if g := gateway(c); g != nil {
+		if state.Successful {
+			event.Acceptance, event.Outcome = "accepted", "completed"
+		} else {
+			f := g.rejection(502)
+			event.ErrorCode, event.Acceptance, event.Outcome = f.Reason, f.Acceptance, f.Outcome
+		}
+	}
+	state.AddEvent(event)
 }
 
 // Rules explicitly inherit the global default or override it. Rules without a

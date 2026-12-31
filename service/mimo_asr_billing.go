@@ -12,6 +12,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 // MiMoASRPolicy pins the same option for distribution, reservation and retries
@@ -47,6 +48,92 @@ func RestrictMiMoASRChannels(c *gin.Context) error {
 	}
 	GetChannelConstraints(c).AddFilter(hostdto.ChannelFilter{Kind: hostdto.FilterMiMoASR, RemainingASRChannels: remaining})
 	return nil
+}
+
+// PrepareMiMoASRAttempt runs only after StartAttempt validated the native
+// Chat route against the reserved seconds policy. Never opt into this path by
+// model name, a caller-supplied header or an audio block alone.
+func PrepareMiMoASRAttempt(c *gin.Context, info *relaycommon.RelayInfo) {
+	g, m := gateway(c), info.MiMoASR
+	if m == nil || !m.Charge || info.Billing == nil || info.UserId <= 0 || info.ChannelSetting.PassThroughBodyEnabled {
+		return
+	}
+	for _, f := range GetChannelConstraints(c).Filters {
+		if f.Kind != hostdto.FilterMiMoASR || !f.RemainingASRChannels[info.ChannelId] {
+			continue
+		}
+		if info.RetryIndex == 0 {
+			language, dedicated := gatewaySingleAudio(c)
+			m.Language = language
+			if dedicated && g != nil && g.outbound == 0 {
+				g.asrMeter = m
+			}
+		} else if g != nil && g.asrMeter == m && info.RetryIndex == g.outbound && g.failure.Acceptance == "not_accepted" {
+			g.nextID = info.ChannelId
+		}
+		return
+	}
+}
+
+// The meter already verified the WAV/MP3 duration. Check the original JSON
+// too, since an ASR request may also contain tools, text or ignored fields.
+func gatewaySingleAudio(c *gin.Context) (language string, valid bool) {
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return "", false
+	}
+	raw, err := storage.Bytes()
+	if err != nil || !gjson.ValidBytes(raw) {
+		return "", false
+	}
+	body := gatewayObject(gjson.ParseBytes(raw))
+	if body["model"].String() != mimoasr.Model || !body["messages"].IsArray() {
+		return "", false
+	}
+	for key, value := range body {
+		switch key {
+		case "model", "messages":
+		case "stream":
+			if value.Type != gjson.True && value.Type != gjson.False {
+				return "", false
+			}
+		case "asr_options":
+			options := gatewayObject(value)
+			language = options["language"].String()
+			if len(options) != 1 || options["language"].Type != gjson.String ||
+				(language != "auto" && language != "zh" && language != "en") {
+				return "", false
+			}
+		case "stream_options":
+			options := gatewayObject(value)
+			if len(options) != 1 || options["include_usage"].Type != gjson.True {
+				return "", false
+			}
+		default:
+			return "", false
+		}
+	}
+	messages := body["messages"].Array()
+	if len(messages) != 1 {
+		return "", false
+	}
+	msg := gatewayObject(messages[0])
+	if len(msg) != 2 || msg["role"].String() != "user" || !msg["content"].IsArray() {
+		return "", false
+	}
+	parts := msg["content"].Array()
+	if len(parts) != 1 {
+		return "", false
+	}
+	part := gatewayObject(parts[0])
+	audio := gatewayObject(part["input_audio"])
+	if len(part) != 2 || part["type"].String() != "input_audio" || audio["data"].Type != gjson.String {
+		return "", false
+	}
+	if len(audio) != 1 && (len(audio) != 2 || (audio["format"].String() != "wav" && audio["format"].String() != "mp3")) {
+		return "", false
+	}
+	return language, true
 }
 
 func mimoResult(info *relaycommon.RelayInfo) (int, string) {

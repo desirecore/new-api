@@ -19,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/samber/lo"
+	"github.com/tidwall/sjson"
 
 	"github.com/gin-gonic/gin"
 )
@@ -64,6 +65,9 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		ok := m.StartAttempt(info.ChannelId, info.UpstreamModelName, info.PriceData.GroupRatioInfo.GroupRatio)
 		if m.Charge && (!ok || info.Billing == nil || info.ChannelType != constant.ChannelTypeOpenAI) {
 			return types.NewError(fmt.Errorf("invalid MiMo ASR billing route"), types.ErrorCodeModelPriceError, types.ErrOptionWithSkipRetry())
+		}
+		if m.Charge {
+			service.PrepareMiMoASRAttempt(c, info)
 		}
 	}
 	// 判断用户是否需要返回使用情况
@@ -143,6 +147,14 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		jsonData, err := common.Marshal(convertedRequest)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeJsonMarshalFailed, types.ErrOptionWithSkipRetry())
+		}
+		// Native Chat's generic DTO omits the speech hint. Restore only the
+		// validated value before channel filters, plugins and operator overrides.
+		if m := info.MiMoASR; m != nil && m.Charge && m.Language != "" {
+			jsonData, err = sjson.SetBytes(jsonData, "asr_options.language", m.Language)
+			if err != nil {
+				return newConvertRequestFailedError(c, info, err)
+			}
 		}
 
 		// remove disabled fields for OpenAI API

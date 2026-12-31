@@ -2,6 +2,7 @@ package claude
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -356,7 +357,9 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		Usage:        &dto.Usage{},
 	}
 	var err *types.NewAPIError
+	onlyKeepalives := info.RelayFormat == types.RelayFormatClaude && service.GatewayNegotiated(c)
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+		onlyKeepalives = onlyKeepalives && service.IsGatewayMessagesPing(data)
 		err = HandleStreamResponseData(c, info, claudeInfo, data)
 		if err != nil {
 			sr.Stop(err)
@@ -367,6 +370,12 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		return nil, err
 	}
 
+	// An empty or ping-only stream provides no usage or generation evidence.
+	// Let the failed-request path release the reservation. The result remains
+	// unknown and must not be replayed, including after client cancellation.
+	if onlyKeepalives {
+		return nil, types.NewErrorWithStatusCode(errors.New("message stream ended before any message event"), types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+	}
 	HandleStreamFinalResponse(c, info, claudeInfo)
 	return claudeInfo.Usage, nil
 }

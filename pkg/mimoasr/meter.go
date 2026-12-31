@@ -88,6 +88,7 @@ func (p Policy) ChargesUser(userID int) bool {
 
 type Meter struct {
 	Policy
+	Language     string // Validated native Chat language hint, preserved across attempts.
 	Charge       bool
 	InputMS      int
 	MaxSeconds   int

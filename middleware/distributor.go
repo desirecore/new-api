@@ -52,6 +52,18 @@ func Distribute() func(c *gin.Context) {
 			abortWithOpenAiMessage(c, invalidRequestStatus(err), i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
 			return
 		}
+		if service.GatewayNegotiated(c) {
+			storage, err := common.GetBodyStorage(c)
+			if err != nil {
+				abortWithOpenAiMessage(c, invalidRequestStatus(err), "invalid_input")
+				return
+			}
+			fields, err := common.ReadBodyJSONFields(storage, "desirecore")
+			if err != nil || len(fields) != 1 || fields[0].Exists() {
+				abortWithOpenAiMessage(c, http.StatusBadRequest, "invalid_input")
+				return
+			}
+		}
 		if !admitVideoSubmission(c, modelRequest.Model) {
 			return
 		}
@@ -128,6 +140,7 @@ func Distribute() func(c *gin.Context) {
 				})
 			}
 			if selectErr != nil {
+				service.GatewayRouteError(c, selectErr)
 				if selectErr.FilterKind == taskdto.FilterTaskPluginIdentity {
 					logTaskPluginChannelDecision(c, selectErr.Channel, modelRequest.Model, "channel_rejected", "identity_mismatch")
 				}
@@ -142,9 +155,13 @@ func Distribute() func(c *gin.Context) {
 			}
 		}
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
-		SetupContextForSelectedChannel(c, channel, modelRequest.Model)
+		if err := SetupContextForSelectedChannel(c, channel, modelRequest.Model); err != nil && service.GatewayNegotiated(c) {
+			service.SetGatewayRejection(c, "route_unavailable")
+			abortWithOpenAiMessage(c, http.StatusServiceUnavailable, err.Error())
+			return
+		}
 		c.Next()
-		if channel != nil && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
+		if !service.GatewayNegotiated(c) && channel != nil && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
 			service.RecordChannelAffinity(c, channel.Id)
 		}
 	}

@@ -11,6 +11,7 @@ import (
 
 var filterEvalOrder = []dto.ChannelFilterKind{
 	dto.FilterRequestPath,
+	dto.FilterGatewayRoute,
 	dto.FilterTaskPluginEndpoint,
 	dto.FilterTaskPluginIdentity,
 	dto.FilterResponsesWebSocket,
@@ -93,6 +94,8 @@ func candidatePassesKindFilters(ch *Channel, exists bool, modelName string, kind
 
 func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilter) bool {
 	switch filter.Kind {
+	case dto.FilterGatewayRoute:
+		return slices.Contains(filter.ChannelIDs, ch.Id)
 	case dto.FilterMiMoASR:
 		return ch.Type == constant.ChannelTypeOpenAI && ch.Status == common.ChannelStatusEnabled && filter.RemainingASRChannels[ch.Id]
 	case dto.FilterRequestPath:
